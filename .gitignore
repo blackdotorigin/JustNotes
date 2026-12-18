@@ -1,0 +1,19 @@
+# Rust
+/target/
+Cargo.lock
+
+# Node / React
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+.vite/
+
+# Generated study outputs & media caches
+YouTube-Learning/
+output/
+*.webm
+*.mp4
+*.mkv
+*.vtt
+.env
+.DS_Store
