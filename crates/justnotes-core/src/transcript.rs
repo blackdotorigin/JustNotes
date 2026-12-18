@@ -1,7 +1,8 @@
 use crate::model::TranscriptCue;
 use regex::Regex;
+use std::sync::OnceLock;
 
-const VISUAL_CUE_PATTERNS: &[&str] = &[
+const VISUAL_CUE_PHRASES: &[&str] = &[
     "look at this",
     "look here",
     "see here",
@@ -12,18 +13,36 @@ const VISUAL_CUE_PATTERNS: &[&str] = &[
     "flowchart",
     "architecture",
     "whiteboard",
-    "draw",
     "sketch",
-    "code",
-    "table",
     "chart",
     "slide",
     "figure",
     "example here",
+    // Hinglish visual cues
     "dekho",
     "yahan dekho",
+    "idhar dekho",
     "screen pe",
+    "screen par",
+    "board pe",
+    "board par",
+    "dhyan se",
+    "samjho",
 ];
+
+fn visual_cue_regexes() -> &'static Vec<(&'static str, Regex)> {
+    static REGEXES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    REGEXES.get_or_init(|| {
+        VISUAL_CUE_PHRASES
+            .iter()
+            .filter_map(|&phrase| {
+                let escaped = regex::escape(phrase);
+                let pattern = format!(r"(?i)\b{escaped}\b");
+                Regex::new(&pattern).ok().map(|re| (phrase, re))
+            })
+            .collect()
+    })
+}
 
 /// Parses a WebVTT string into normalized, deduplicated `TranscriptCue` entries.
 pub fn parse_vtt(vtt_content: &str) -> Vec<TranscriptCue> {
@@ -175,10 +194,9 @@ pub fn group_cues_into_blocks(cues: &[&TranscriptCue], window_secs: f64) -> Vec<
 }
 
 fn find_visual_cue(text: &str) -> (bool, Option<String>) {
-    let lower = text.to_ascii_lowercase();
-    for &pat in VISUAL_CUE_PATTERNS {
-        if lower.contains(pat) {
-            return (true, Some(pat.to_string()));
+    for (phrase, re) in visual_cue_regexes() {
+        if re.is_match(text) {
+            return (true, Some((*phrase).to_string()));
         }
     }
     (false, None)
@@ -278,6 +296,23 @@ by Indently learning Python made simple
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].text, "this video was brought to you by Indently");
         assert_eq!(cues[1].text, "learning Python made simple");
+    }
+
+    #[test]
+    fn word_boundary_cues_ignore_substrings_like_decode_or_stable() {
+        let vtt = "\
+WEBVTT
+
+00:00:01.000 --> 00:00:03.000
+We need to decode this table-driven stable code
+
+00:00:03.000 --> 00:00:05.000
+Yahan dekho architecture diagram on screen
+";
+        let cues = parse_vtt(vtt);
+        assert_eq!(cues.len(), 2);
+        assert!(!cues[0].has_visual_cue);
+        assert!(cues[1].has_visual_cue);
     }
 
     #[test]

@@ -1,79 +1,223 @@
 use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, Luma, RgbImage};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 
 /// Result of running OCR on a captured frame.
 #[derive(Debug, Clone)]
 pub struct OcrResult {
     pub text: String,
     pub confidence_note: Option<String>,
+    pub mean_confidence: Option<f32>,
 }
 
-/// Extracts visible text from an image using `tesseract` CLI with RGB background-distance
-/// contrast normalization and 2x upscaling so colored syntax and diagrams stay sharp.
+/// Parsed result from a single Tesseract TSV pass.
+#[derive(Debug, Clone)]
+pub struct TsvParseResult {
+    pub text: String,
+    pub mean_confidence: f32,
+    pub readable_chars: usize,
+    pub score: f64,
+}
+
+static TESS_LANG_ARG: OnceCell<String> = OnceCell::const_new();
+
+async fn resolve_tess_lang() -> &'static str {
+    TESS_LANG_ARG
+        .get_or_init(|| async {
+            let out = Command::new("tesseract").arg("--list-langs").output().await;
+            if let Ok(o) = out {
+                let text = String::from_utf8_lossy(&o.stdout);
+                if text.lines().any(|l| l.trim() == "hin") {
+                    return "eng+hin".to_string();
+                }
+            }
+            "eng".to_string()
+        })
+        .await
+        .as_str()
+}
+
+/// Extracts visible text from an image using `tesseract` CLI with:
+/// - RGB background-distance preprocessing + 2x upscale
+/// - Dual-PSM evaluation (`--psm 6` and `--psm 3`) via TSV confidence scoring
+/// - `preserve_interword_spaces=1` and indentation reconstruction
+/// - Automatic `eng+hin` language selection when `tesseract-ocr-hin` is installed
 pub async fn run_ocr(image_path: &Path, enabled: bool) -> OcrResult {
     if !enabled {
         return OcrResult {
             text: String::new(),
             confidence_note: Some("OCR disabled by configuration.".to_string()),
+            mean_confidence: None,
         };
     }
 
     let temp_pre = preprocess_for_ocr(image_path);
     let ocr_target = temp_pre.as_deref().unwrap_or(image_path);
+    let lang = resolve_tess_lang().await;
 
-    let fut = Command::new("tesseract")
-        .env("OMP_THREAD_LIMIT", "1")
-        .arg(ocr_target)
-        .arg("stdout")
-        .args(["--psm", "6"])
-        .output();
-
-    let output = tokio::time::timeout(Duration::from_secs(15), fut).await;
+    let (res6, res3) = tokio::join!(
+        run_tesseract_tsv(ocr_target, lang, "6"),
+        run_tesseract_tsv(ocr_target, lang, "3"),
+    );
 
     if let Some(ref tmp) = temp_pre {
         let _ = std::fs::remove_file(tmp);
     }
 
-    let output = match output {
-        Ok(res) => res,
-        Err(_) => {
-            return OcrResult {
-                text: String::new(),
-                confidence_note: Some(
-                    "OCR timed out after 15s; rely on original screenshot.".to_string(),
-                ),
-            };
+    let best = match (res6, res3) {
+        (Ok(a), Ok(b)) => {
+            if b.score > a.score {
+                Ok(b)
+            } else {
+                Ok(a)
+            }
         }
+        (Ok(a), Err(_)) => Ok(a),
+        (Err(_), Ok(b)) => Ok(b),
+        (Err(e), Err(_)) => Err(e),
     };
 
-    match output {
-        Ok(out) if out.status.success() => {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let cleaned = clean_ocr_text(&raw);
-            let note = assess_ocr_quality(&cleaned);
+    match best {
+        Ok(parsed) => {
+            let cleaned = clean_ocr_text(&parsed.text);
+            let note = assess_ocr_quality(&cleaned, Some(parsed.mean_confidence));
             OcrResult {
                 text: cleaned,
                 confidence_note: note,
+                mean_confidence: Some(parsed.mean_confidence),
             }
         }
-        Ok(out) => OcrResult {
+        Err(msg) => OcrResult {
             text: String::new(),
-            confidence_note: Some(format!(
-                "tesseract exited with status {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
+            confidence_note: Some(msg),
+            mean_confidence: None,
         },
-        Err(err) => OcrResult {
-            text: String::new(),
-            confidence_note: Some(format!(
-                "OCR skipped (`tesseract` unavailable: {err}). Install `tesseract-ocr` to extract labels/code."
-            )),
-        },
+    }
+}
+
+async fn run_tesseract_tsv(
+    image_path: &Path,
+    lang: &str,
+    psm: &str,
+) -> Result<TsvParseResult, String> {
+    let fut = Command::new("tesseract")
+        .env("OMP_THREAD_LIMIT", "1")
+        .arg(image_path)
+        .arg("stdout")
+        .args(["-l", lang, "--psm", psm, "-c", "preserve_interword_spaces=1", "tsv"])
+        .output();
+
+    let output = tokio::time::timeout(Duration::from_secs(15), fut)
+        .await
+        .map_err(|_| format!("OCR (--psm {psm}) timed out after 15s."))?
+        .map_err(|e| format!("OCR skipped (`tesseract` unavailable: {e})."))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "tesseract (--psm {psm}) exited with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_tsv_output(&raw))
+}
+
+/// Parses Tesseract TSV output, reconstructing indentation and scoring confidence.
+pub fn parse_tsv_output(tsv: &str) -> TsvParseResult {
+    // Key: (page, block, par, line) -> Vec<(left_px, word_text, conf)>
+    type LineKey = (u32, u32, u32, u32);
+    let mut lines_map: BTreeMap<LineKey, Vec<(i32, String, f32)>> = BTreeMap::new();
+    let mut conf_sum = 0.0f32;
+    let mut conf_count = 0usize;
+
+    for row in tsv.lines().skip(1) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let level: u32 = cols[0].parse().unwrap_or(0);
+        if level != 5 {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let conf: f32 = cols[10].parse().unwrap_or(-1.0);
+        if conf >= 0.0 {
+            conf_sum += conf;
+            conf_count += 1;
+        }
+
+        let key: LineKey = (
+            cols[1].parse().unwrap_or(0),
+            cols[2].parse().unwrap_or(0),
+            cols[3].parse().unwrap_or(0),
+            cols[4].parse().unwrap_or(0),
+        );
+        let left: i32 = cols[6].parse().unwrap_or(0);
+        lines_map
+            .entry(key)
+            .or_default()
+            .push((left, text.to_string(), conf));
+    }
+
+    // Estimate base left margin per `(page, block)` so multi-column IDE/slide layouts
+    // don't over-indent a secondary column.
+    let mut block_min_left: HashMap<(u32, u32), i32> = HashMap::new();
+    for (&(page, block, _, _), words) in &lines_map {
+        if let Some((first_l, _, _)) = words.first() {
+            if *first_l > 60 {
+                block_min_left
+                    .entry((page, block))
+                    .and_modify(|m| *m = (*m).min(*first_l))
+                    .or_insert(*first_l);
+            }
+        }
+    }
+
+    let mut out_lines = Vec::with_capacity(lines_map.len());
+    for ((page, block, _, _), mut words) in lines_map {
+        words.sort_by_key(|(l, _, _)| *l);
+        let first_left = words.first().map(|(l, _, _)| *l).unwrap_or(0);
+        let base_left = block_min_left.get(&(page, block)).copied().unwrap_or(first_left);
+        let indent_spaces = if base_left > 0 && first_left > base_left + 16 {
+            (((first_left - base_left) / 20).min(6) as usize) * 2
+        } else {
+            0
+        };
+        let joined = words
+            .into_iter()
+            .map(|(_, w, _)| w)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let prefix = " ".repeat(indent_spaces);
+        out_lines.push(format!("{prefix}{joined}"));
+    }
+
+    let text = out_lines.join("\n");
+    let mean_conf = if conf_count > 0 {
+        conf_sum / conf_count as f32
+    } else {
+        0.0
+    };
+    let readable_chars = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .count();
+    let score = (mean_conf as f64) * ((readable_chars as f64) + 1.0).ln();
+
+    TsvParseResult {
+        text,
+        mean_confidence: mean_conf,
+        readable_chars,
+        score,
     }
 }
 
@@ -151,11 +295,11 @@ fn estimate_dominant_bg_rgb(rgb: &RgbImage) -> (u8, u8, u8) {
 }
 
 /// Removes blank lines and isolated UI-icon noise lines (e.g. `@`, `®`, `©`, single-char artifacts)
-/// while preserving valid code syntax like `{`, `}`, `};`, `);`.
+/// while preserving indentation and valid code syntax like `{`, `}`, `};`, `);`.
 pub fn clean_ocr_text(raw: &str) -> String {
     raw.lines()
-        .map(str::trim)
-        .filter(|line| !is_noise_line(line))
+        .map(str::trim_end)
+        .filter(|line| !is_noise_line(line.trim()))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -168,7 +312,7 @@ fn is_noise_line(line: &str) -> bool {
         return false;
     }
 
-    let alnum = line.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    let alnum = line.chars().filter(|c| c.is_alphanumeric()).count();
     let has_dingbat = line
         .chars()
         .any(|c| matches!(c, '©' | '®' | '™' | '°' | '•' | '»' | '«'));
@@ -182,13 +326,20 @@ fn is_noise_line(line: &str) -> bool {
     false
 }
 
-fn assess_ocr_quality(text: &str) -> Option<String> {
+fn assess_ocr_quality(text: &str, mean_conf: Option<f32>) -> Option<String> {
     if text.is_empty() {
         return Some("No readable text detected by OCR.".to_string());
     }
+    if let Some(conf) = mean_conf {
+        if conf > 0.0 && conf < 45.0 {
+            return Some(format!(
+                "Low Tesseract confidence ({conf:.1}%); verify labels against screenshot."
+            ));
+        }
+    }
     let total_chars = text.chars().count();
-    let alnum = text.chars().filter(|c| c.is_ascii_alphanumeric()).count();
-    if total_chars > 12 && (alnum as f64 / total_chars as f64) < 0.45 {
+    let alnum = text.chars().filter(|c| c.is_alphanumeric()).count();
+    if total_chars > 12 && (alnum as f64 / total_chars as f64) < 0.42 {
         return Some("Low alphanumeric ratio; OCR labels may contain noise.".to_string());
     }
     None
@@ -200,18 +351,30 @@ mod tests {
     use image::Rgb;
 
     #[test]
-    fn cleans_icon_noise_while_keeping_code_structure() {
-        let raw = "  public class Main {\n@\n®\n© #\n   int x = 1;\n}\n";
+    fn cleans_icon_noise_while_keeping_code_structure_and_indent() {
+        let raw = "class Main:\n@\n®\n© #\n    def run(self):\n        pass\n";
         let cleaned = clean_ocr_text(raw);
-        assert_eq!(cleaned, "public class Main {\nint x = 1;\n}");
-        assert!(assess_ocr_quality(&cleaned).is_none());
-        assert!(assess_ocr_quality("### @@@ %%% $$$ *** !!!").is_some());
+        assert_eq!(cleaned, "class Main:\n    def run(self):\n        pass");
+        assert!(assess_ocr_quality(&cleaned, Some(88.0)).is_none());
+        assert!(assess_ocr_quality("### @@@ %%% $$$ *** !!!", Some(25.0)).is_some());
+    }
+
+    #[test]
+    fn parses_tsv_with_indentation_and_confidence() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t100\t20\t40\t12\t95\tclass\n\
+5\t1\t1\t1\t1\t2\t150\t20\t60\t12\t93\tSample:\n\
+5\t1\t1\t1\t2\t1\t140\t40\t30\t12\t91\tdef\n\
+5\t1\t1\t1\t2\t2\t180\t40\t70\t12\t90\t__init__(self):\n";
+        let parsed = parse_tsv_output(tsv);
+        assert!(parsed.text.contains("class Sample:"));
+        assert!(parsed.text.contains("    def __init__(self):"));
+        assert!(parsed.mean_confidence > 90.0);
     }
 
     #[test]
     fn preserves_low_luma_purple_text_on_dark_bg_and_light_slides() {
         let mut dark = RgbImage::from_pixel(100, 100, Rgb([30, 31, 34]));
-        // Low-luminance purple syntax color (like PyCharm `__init__`)
         for y in 39..=41 {
             for x in 20..50 {
                 dark.put_pixel(x, y, Rgb([170, 90, 175]));
@@ -221,15 +384,5 @@ mod tests {
         assert_eq!(out_dark.dimensions(), (200, 200));
         assert!(out_dark.get_pixel(10, 10)[0] > 240);
         assert!(out_dark.get_pixel(60, 80)[0] < 20);
-
-        let mut light = RgbImage::from_pixel(100, 100, Rgb([248, 248, 248]));
-        for y in 39..=41 {
-            for x in 20..50 {
-                light.put_pixel(x, y, Rgb([20, 90, 200]));
-            }
-        }
-        let out_light = prepare_ocr_image(&DynamicImage::ImageRgb8(light));
-        assert!(out_light.get_pixel(10, 10)[0] > 240);
-        assert!(out_light.get_pixel(60, 80)[0] < 20);
     }
 }

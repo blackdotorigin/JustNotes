@@ -254,7 +254,8 @@ async fn list_packs(State(state): State<AppState>) -> impl IntoResponse {
     if let Ok(entries) = std::fs::read_dir(&state.output_root) {
         for entry in entries.flatten() {
             let dir = entry.path();
-            if !dir.is_dir() || dir.file_name().and_then(|s| s.to_str()) == Some("_videos") {
+            let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !dir.is_dir() || dir_name.starts_with('_') {
                 continue;
             }
             let meta_path = dir.join("metadata.json");

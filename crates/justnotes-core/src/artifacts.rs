@@ -102,16 +102,52 @@ fn render_notes(
             for f in &sec_frames {
                 let fts = format_timestamp(f.timestamp_secs);
                 let furl = youtube_timestamp_url(&metadata.source_url, f.timestamp_secs);
+                let slide_title = extract_slide_title(&f.ocr_text)
+                    .unwrap_or_else(|| ch.title.clone());
                 out.push_str(&format!(
-                    "#### Frame at [{fts}]({furl}) (`{}`)\n\n",
+                    "#### {} — [{fts}]({furl}) (`{}`)\n\n",
+                    slide_title,
                     f.kind.as_str()
                 ));
-                out.push_str(&format!("![Frame at {fts}]({})\n\n", f.rel_path));
+                out.push_str(&format!("![{slide_title} at {fts}]({})\n\n", f.rel_path));
+                if !f.ocr_text.trim().is_empty() {
+                    let preview_lines: Vec<&str> = f
+                        .ocr_text
+                        .lines()
+                        .filter(|l| l.trim().chars().filter(|c| c.is_alphanumeric()).count() >= 3)
+                        .take(12)
+                        .collect();
+                    if !preview_lines.is_empty() {
+                        out.push_str("**On-Screen Text (OCR):**\n```text\n");
+                        out.push_str(&preview_lines.join("\n"));
+                        out.push_str("\n```\n\n");
+                    }
+                }
             }
         }
     }
 
     out
+}
+
+fn extract_slide_title(ocr_text: &str) -> Option<String> {
+    let candidates: Vec<&str> = ocr_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let alnum = line.chars().filter(|c| c.is_alphanumeric()).count();
+            let has_ui_noise = line.contains('®') || line.contains('©') || line.ends_with(".png");
+            let is_tab_bar = (line.contains(".py") || line.contains("mainpy")) && line.contains('x');
+            alnum >= 4 && !has_ui_noise && !is_tab_bar && line.len() <= 80
+        })
+        .collect();
+
+    // Prefer class/function definitions when present on code screens.
+    candidates
+        .iter()
+        .find(|l| l.starts_with("class ") || l.starts_with("def ") || l.starts_with("public "))
+        .or_else(|| candidates.first())
+        .map(|s| (*s).to_string())
 }
 
 fn render_diagrams(metadata: &VideoMetadata, frames: &[FrameInfo]) -> String {
