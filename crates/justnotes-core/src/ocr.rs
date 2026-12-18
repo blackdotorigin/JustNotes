@@ -1,5 +1,6 @@
 use image::imageops::FilterType;
-use image::{DynamicImage, GrayImage, Luma};
+use image::{DynamicImage, GrayImage, Luma, RgbImage};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
@@ -11,8 +12,8 @@ pub struct OcrResult {
     pub confidence_note: Option<String>,
 }
 
-/// Extracts visible text from an image using `tesseract` CLI with adaptive
-/// dark/light polarity normalization and 2x upscaling for crisp text/code recognition.
+/// Extracts visible text from an image using `tesseract` CLI with RGB background-distance
+/// contrast normalization and 2x upscaling so colored syntax and diagrams stay sharp.
 pub async fn run_ocr(image_path: &Path, enabled: bool) -> OcrResult {
     if !enabled {
         return OcrResult {
@@ -76,8 +77,6 @@ pub async fn run_ocr(image_path: &Path, enabled: bool) -> OcrResult {
     }
 }
 
-/// Builds a temporary grayscale image with adaptive polarity (inverts dark-mode frames
-/// so text is always dark-on-light for Tesseract) and upscales small frames 2x.
 fn preprocess_for_ocr(image_path: &Path) -> Option<PathBuf> {
     let img = image::open(image_path).ok()?;
     let preprocessed = prepare_ocr_image(&img);
@@ -86,53 +85,69 @@ fn preprocess_for_ocr(image_path: &Path) -> Option<PathBuf> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("frame");
-    let tmp_path = std::env::temp_dir().join(format!("justnotes_ocr_{stem}_{}.png", std::process::id()));
+    let tmp_path =
+        std::env::temp_dir().join(format!("justnotes_ocr_{stem}_{}.png", std::process::id()));
     preprocessed.save(&tmp_path).ok()?;
     Some(tmp_path)
 }
 
-/// Pure-Rust adaptive OCR preprocessing suitable for both light slides and dark IDEs/whiteboards.
+/// Converts any dark or light frame into crisp dark-ink-on-white grayscale using
+/// Chebyshev RGB distance from the dominant background color.
+/// This preserves low-luminance colored syntax tokens (e.g. purple/blue dunder names on dark IDEs).
 pub fn prepare_ocr_image(img: &DynamicImage) -> GrayImage {
-    let gray = img.to_luma8();
-    let (w, h) = gray.dimensions();
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let (bg_r, bg_g, bg_b) = estimate_dominant_bg_rgb(&rgb);
 
-    // Sample average luma to detect dark-mode UI/IDE/whiteboards vs light-mode slides.
-    let mut sum: u64 = 0;
-    let mut count: u64 = 0;
-    for y in (0..h).step_by(4) {
-        for x in (0..w).step_by(4) {
-            sum += gray.get_pixel(x, y)[0] as u64;
-            count += 1;
-        }
-    }
-    let mean_luma = if count > 0 { sum / count } else { 128 };
-    let is_dark_bg = mean_luma < 120;
+    let mut out = GrayImage::new(w, h);
+    for (x, y, px) in rgb.enumerate_pixels() {
+        let dr = px[0].abs_diff(bg_r);
+        let dg = px[1].abs_diff(bg_g);
+        let db = px[2].abs_diff(bg_b);
+        let dist = dr.max(dg).max(db);
 
-    let mut adjusted = GrayImage::new(w, h);
-    for (x, y, px) in gray.enumerate_pixels() {
-        let mut v = px[0];
-        if is_dark_bg {
-            v = 255 - v;
-        }
-        // Mild contrast stretch to sharpen anti-aliased text on light background.
-        let stretched = if v < 40 {
-            0
-        } else if v > 235 {
-            255
+        let ink = if dist <= 18 {
+            255u8
+        } else if dist >= 90 {
+            0u8
         } else {
-            (((v - 40) as u32 * 255) / 195) as u8
+            (255u32 - ((dist as u32 - 18) * 255 / 72)) as u8
         };
-        adjusted.put_pixel(x, y, Luma([stretched]));
+        out.put_pixel(x, y, Luma([ink]));
     }
 
     if w < 2000 {
-        let dyn_img = DynamicImage::ImageLuma8(adjusted);
-        dyn_img
+        DynamicImage::ImageLuma8(out)
             .resize_exact(w * 2, h * 2, FilterType::CatmullRom)
             .to_luma8()
     } else {
-        adjusted
+        out
     }
+}
+
+fn estimate_dominant_bg_rgb(rgb: &RgbImage) -> (u8, u8, u8) {
+    let (w, h) = rgb.dimensions();
+    let mut counts: HashMap<(u8, u8, u8), usize> = HashMap::new();
+
+    for y in (0..h).step_by(4) {
+        for x in (0..w).step_by(4) {
+            let p = rgb.get_pixel(x, y);
+            let bucket = (p[0] >> 3, p[1] >> 3, p[2] >> 3);
+            *counts.entry(bucket).or_insert(0) += 1;
+        }
+    }
+
+    let (br, bg, bb) = counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(k, _)| k)
+        .unwrap_or((3, 3, 3));
+
+    (
+        (br << 3).saturating_add(4),
+        (bg << 3).saturating_add(4),
+        (bb << 3).saturating_add(4),
+    )
 }
 
 /// Removes blank lines and isolated UI-icon noise lines (e.g. `@`, `®`, `©`, single-char artifacts)
@@ -149,7 +164,6 @@ fn is_noise_line(line: &str) -> bool {
     if line.is_empty() {
         return true;
     }
-    // Keep common structural code closings/tokens intact.
     if matches!(line, "{" | "}" | "};" | ");" | "]" | "],") {
         return false;
     }
@@ -159,11 +173,9 @@ fn is_noise_line(line: &str) -> bool {
         .chars()
         .any(|c| matches!(c, '©' | '®' | '™' | '°' | '•' | '»' | '«'));
 
-    // Single isolated character (except digits/braces handled above) is almost always an icon misread.
     if line.chars().count() <= 2 && alnum <= 1 {
         return true;
     }
-    // Dingbat symbol lines with negligible real text are toolbar/sidebar icon artifacts.
     if has_dingbat && alnum < 4 {
         return true;
     }
@@ -185,7 +197,7 @@ fn assess_ocr_quality(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::RgbImage;
+    use image::Rgb;
 
     #[test]
     fn cleans_icon_noise_while_keeping_code_structure() {
@@ -197,14 +209,27 @@ mod tests {
     }
 
     #[test]
-    fn inverts_dark_backgrounds_and_preserves_light_slides() {
-        let dark = DynamicImage::ImageRgb8(RgbImage::from_pixel(100, 100, image::Rgb([30, 30, 30])));
-        let out_dark = prepare_ocr_image(&dark);
+    fn preserves_low_luma_purple_text_on_dark_bg_and_light_slides() {
+        let mut dark = RgbImage::from_pixel(100, 100, Rgb([30, 31, 34]));
+        // Low-luminance purple syntax color (like PyCharm `__init__`)
+        for y in 39..=41 {
+            for x in 20..50 {
+                dark.put_pixel(x, y, Rgb([170, 90, 175]));
+            }
+        }
+        let out_dark = prepare_ocr_image(&DynamicImage::ImageRgb8(dark));
         assert_eq!(out_dark.dimensions(), (200, 200));
-        assert!(out_dark.get_pixel(10, 10)[0] > 200);
+        assert!(out_dark.get_pixel(10, 10)[0] > 240);
+        assert!(out_dark.get_pixel(60, 80)[0] < 20);
 
-        let light = DynamicImage::ImageRgb8(RgbImage::from_pixel(100, 100, image::Rgb([245, 245, 245])));
-        let out_light = prepare_ocr_image(&light);
-        assert!(out_light.get_pixel(10, 10)[0] > 200);
+        let mut light = RgbImage::from_pixel(100, 100, Rgb([248, 248, 248]));
+        for y in 39..=41 {
+            for x in 20..50 {
+                light.put_pixel(x, y, Rgb([20, 90, 200]));
+            }
+        }
+        let out_light = prepare_ocr_image(&DynamicImage::ImageRgb8(light));
+        assert!(out_light.get_pixel(10, 10)[0] > 240);
+        assert!(out_light.get_pixel(60, 80)[0] < 20);
     }
 }

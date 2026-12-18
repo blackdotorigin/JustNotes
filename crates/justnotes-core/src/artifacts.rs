@@ -210,11 +210,100 @@ fn build_heuristic_mermaid(ocr_text: &str, title: &str) -> Option<String> {
     Some(m)
 }
 
+pub struct StitchedCodeBlock<'a> {
+    pub chapter: Option<String>,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub lines: Vec<String>,
+    pub frames: Vec<&'a FrameInfo>,
+}
+
+/// Merges consecutive scrolled/incremental code frames by appending only unseen lines
+/// when frames share substantial code overlap.
+pub fn stitch_code_frames<'a>(frames: &[&'a FrameInfo]) -> Vec<StitchedCodeBlock<'a>> {
+    let mut blocks: Vec<StitchedCodeBlock<'a>> = Vec::new();
+
+    for &f in frames {
+        let raw_lines: Vec<String> = f
+            .ocr_text
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+
+        if let Some(last) = blocks.last_mut() {
+            let same_chapter = last.chapter == f.chapter_title;
+            let overlap = count_matching_lines(&last.lines, &raw_lines);
+
+            if same_chapter && overlap >= 2 {
+                append_unseen_lines(&mut last.lines, &raw_lines);
+                last.end_secs = f.timestamp_secs;
+                last.frames.push(f);
+                continue;
+            }
+        }
+
+        blocks.push(StitchedCodeBlock {
+            chapter: f.chapter_title.clone(),
+            start_secs: f.timestamp_secs,
+            end_secs: f.timestamp_secs,
+            lines: raw_lines,
+            frames: vec![f],
+        });
+    }
+
+    blocks
+}
+
+fn normalize_for_match(line: &str) -> String {
+    // Strip leading OCR line numbers / gutter symbols (e.g. "27 ", "> ", "| ") before comparing.
+    let trimmed = line.trim();
+    let without_num = trimmed.trim_start_matches(|c: char| {
+        c.is_ascii_digit() || matches!(c, ' ' | '|' | '>' | '°' | '•' | '~')
+    });
+    without_num
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn count_matching_lines(existing: &[String], incoming: &[String]) -> usize {
+    let existing_norm: Vec<String> = existing
+        .iter()
+        .map(|l| normalize_for_match(l))
+        .filter(|n| n.len() >= 6)
+        .collect();
+
+    incoming
+        .iter()
+        .map(|l| normalize_for_match(l))
+        .filter(|n| n.len() >= 6 && existing_norm.iter().any(|e| e == n))
+        .count()
+}
+
+fn append_unseen_lines(existing: &mut Vec<String>, incoming: &[String]) {
+    let mut seen: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|l| normalize_for_match(l))
+        .filter(|n| n.len() >= 4)
+        .collect();
+
+    for line in incoming {
+        let norm = normalize_for_match(line);
+        if norm.len() >= 4 && !seen.contains(&norm) {
+            seen.insert(norm);
+            existing.push(line.clone());
+        }
+    }
+}
+
 fn render_code_snippets(metadata: &VideoMetadata, frames: &[FrameInfo]) -> String {
     let mut out = String::new();
     out.push_str(&format!("# Code Snippets — {}\n\n", metadata.title));
     out.push_str(
-        "> [!CAUTION] Code extracted via OCR is unverified and may contain symbol misreads (`0`/`O`, `1`/`l`, braces). Always verify against the embedded original screenshot.\n\n",
+        "> [!CAUTION] Code extracted via OCR is unverified and may contain symbol misreads (`0`/`O`, `1`/`l`, braces). Always verify against the embedded original screenshots.\n\n",
     );
 
     let code_frames: Vec<&FrameInfo> = frames
@@ -227,36 +316,73 @@ fn render_code_snippets(metadata: &VideoMetadata, frames: &[FrameInfo]) -> Strin
         return out;
     }
 
-    let mut deduped_code: Vec<&FrameInfo> = Vec::new();
-    for f in code_frames {
-        let dominated = deduped_code.last().map(|prev| {
-            !prev.ocr_text.is_empty() && prev.ocr_text == f.ocr_text
-        }).unwrap_or(false);
-        if !dominated {
-            deduped_code.push(f);
-        }
-    }
+    let blocks = stitch_code_frames(&code_frames);
+    for (idx, block) in blocks.iter().enumerate() {
+        let start_ts = format_timestamp(block.start_secs);
+        let end_ts = format_timestamp(block.end_secs);
+        let start_url = youtube_timestamp_url(&metadata.source_url, block.start_secs);
+        let ch_label = block.chapter.as_deref().unwrap_or("Code Section");
 
-    for (idx, f) in deduped_code.iter().enumerate() {
-        let ts = format_timestamp(f.timestamp_secs);
-        let url = youtube_timestamp_url(&metadata.source_url, f.timestamp_secs);
         out.push_str(&format!(
-            "## Snippet {} — [{ts}]({url})\n\n",
-            idx + 1
+            "## Code Block {} — {} ([{} – {}]({}))\n\n",
+            idx + 1,
+            ch_label,
+            start_ts,
+            end_ts,
+            start_url
         ));
-        if let Some(ch) = &f.chapter_title {
-            out.push_str(&format!("- **Chapter**: {ch}\n"));
-        }
-        out.push_str("- **Verification Status**: Unverified OCR extraction\n\n");
-        out.push_str(&format!("![Code screenshot at {ts}]({})\n\n", f.rel_path));
-        if f.ocr_text.trim().is_empty() {
-            out.push_str("_OCR did not recover readable code text from this screenshot._\n\n");
+        out.push_str(&format!(
+            "- **Verification Status**: Unverified stitched OCR ({} source frame(s))\n\n",
+            block.frames.len()
+        ));
+
+        if block.lines.is_empty() {
+            out.push_str("_OCR did not recover readable code text from these screenshots._\n\n");
         } else {
             out.push_str("```text\n");
-            out.push_str(&f.ocr_text);
+            out.push_str(&block.lines.join("\n"));
             out.push_str("\n```\n\n");
+        }
+
+        out.push_str("### Reference Screenshots\n\n");
+        for f in &block.frames {
+            let fts = format_timestamp(f.timestamp_secs);
+            let furl = youtube_timestamp_url(&metadata.source_url, f.timestamp_secs);
+            out.push_str(&format!("- Screenshot at [{fts}]({furl}):\n\n"));
+            out.push_str(&format!("![Code screenshot at {fts}]({})\n\n", f.rel_path));
         }
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::FrameSource;
+
+    #[test]
+    fn stitches_scrolled_code_without_repeating_seen_lines() {
+        let mk = |ts: f64, text: &str| FrameInfo {
+            id: format!("f-{ts}"),
+            filename: format!("f-{ts}.png"),
+            rel_path: format!("images/f-{ts}.png"),
+            timestamp_secs: ts,
+            source: FrameSource::Baseline,
+            dhash: 0,
+            kind: FrameKind::Code,
+            ocr_text: text.to_string(),
+            ocr_confidence_note: None,
+            aligned_cues: Vec::new(),
+            chapter_title: Some("Methods".into()),
+        };
+
+        let f1 = mk(10.0, "class Microwave:\n    def __init__(self):\n        self.on = False");
+        let f2 = mk(25.0, "    def __init__(self):\n        self.on = False\n    def turn_on(self):\n        self.on = True");
+        let refs = vec![&f1, &f2];
+        let blocks = stitch_code_frames(&refs);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].lines.len(), 5);
+        assert!(blocks[0].lines.iter().any(|l| l.contains("turn_on")));
+    }
 }

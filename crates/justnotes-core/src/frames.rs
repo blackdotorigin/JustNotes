@@ -285,10 +285,53 @@ fn load_eval_gray(path: &Path) -> Option<GrayImage> {
     Some(img.resize_exact(320, 180, FilterType::Triangle).to_luma8())
 }
 
-/// Filters candidate frames in three fast steps before OCR:
-/// 1. Deduplicate consecutive near-identical frames via dHash (Step 3).
-/// 2. Prune intermediate frames superseded by cumulative additions (Step 2).
-/// 3. Run OCR and classify only the surviving frames, then save PNGs to `images_dir`.
+/// Groups consecutive high-similarity frames into clusters and returns the settled
+/// peak index for each cluster (the final core frame right before a sudden screen shift).
+pub fn pick_cluster_peaks(candidates: &[CandidateFrame]) -> Vec<usize> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut peaks = Vec::new();
+    let mut cluster_start = 0usize;
+
+    for i in 1..=candidates.len() {
+        let cluster_closed = if i == candidates.len() {
+            true
+        } else {
+            let prev = &candidates[i - 1];
+            let curr = &candidates[i];
+            let anchor = &candidates[cluster_start];
+            prev.chapter_title != curr.chapter_title
+                || hamming_distance(prev.dhash, curr.dhash) > 8
+                || hamming_distance(anchor.dhash, curr.dhash) > 14
+        };
+
+        if cluster_closed {
+            let end = i - 1;
+            let len = end - cluster_start + 1;
+            // Guard against 1-second transient popups/fades right before a hard scene cut.
+            let peak_idx = if len >= 3
+                && hamming_distance(candidates[end - 2].dhash, candidates[end - 1].dhash) <= 3
+                && hamming_distance(candidates[end - 1].dhash, candidates[end].dhash) > 5
+            {
+                end - 1
+            } else {
+                end
+            };
+            peaks.push(peak_idx);
+            cluster_start = i;
+        }
+    }
+
+    peaks
+}
+
+/// Filters candidate frames using Peak-Before-Shift clustering:
+/// 1. Group consecutive high-similarity frames into clusters and keep only the settled peak
+///    right before each sudden shift (clear/switch/scroll).
+/// 2. Deduplicate recurring slides across recent peaks and prune visual subsets.
+/// 3. Run OCR and classify only the surviving peak frames, then save PNGs to `images_dir`.
 pub async fn select_and_classify_frames(
     candidates: Vec<CandidateFrame>,
     config: &PipelineConfig,
@@ -296,15 +339,26 @@ pub async fn select_and_classify_frames(
 ) -> Result<Vec<FrameInfo>> {
     std::fs::create_dir_all(images_dir).context("Failed to create images directory")?;
 
-    // Step 1 (User's Step 3): Deduplicate identical/near-identical frames immediately.
+    let peak_indices = pick_cluster_peaks(&candidates);
+    let mut peak_set: std::collections::HashSet<usize> = peak_indices.iter().copied().collect();
+
+    let mut cluster_peaks = Vec::with_capacity(peak_indices.len());
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        if peak_set.remove(&idx) {
+            cluster_peaks.push(cand);
+        } else {
+            let _ = std::fs::remove_file(&cand.path);
+        }
+    }
+
+    // Deduplicate across adjacent/recurring peaks (e.g. speaker toggles back to previous slide).
     let mut deduped: Vec<CandidateFrame> = Vec::new();
-    for cand in candidates {
+    for cand in cluster_peaks {
         let is_dup = deduped
             .iter()
             .rev()
             .take(3)
             .any(|kept| hamming_distance(kept.dhash, cand.dhash) <= config.dedup_hamming_threshold);
-
         if is_dup {
             let _ = std::fs::remove_file(&cand.path);
         } else {
@@ -312,7 +366,7 @@ pub async fn select_and_classify_frames(
         }
     }
 
-    // Step 2 (User's Step 2): Cumulative / visual-superset pruning within 60s windows.
+    // Prune consecutive peaks where the later peak is a visual superset within the same chapter.
     let mut pruned: Vec<(CandidateFrame, Option<GrayImage>)> = Vec::new();
     for cand in deduped {
         let curr_gray = load_eval_gray(&cand.path);
@@ -590,5 +644,27 @@ mod tests {
             c.put_pixel(x, 60, Luma([220]));
         }
         assert!(!is_visual_superset(&b, &c));
+    }
+
+    #[test]
+    fn cluster_peaks_captures_last_frame_before_sudden_shift() {
+        let mk = |ts: f64, dhash: u64| CandidateFrame {
+            timestamp_secs: ts,
+            source: FrameSource::Baseline,
+            path: PathBuf::from(format!("f_{ts}.jpg")),
+            dhash,
+            chapter_title: Some("Classes".into()),
+        };
+        // Cluster 1: frames 0, 1, 2 share high similarity (0, 1 bit diff).
+        // Sudden shift at frame 3 (32 bits different) -> peak should be index 2!
+        let cands = vec![
+            mk(0.0, 0b0000_0000),
+            mk(1.0, 0b0000_0001),
+            mk(2.0, 0b0000_0011),
+            mk(3.0, 0xFFFF_0000),
+            mk(4.0, 0xFFFF_0001),
+        ];
+        let peaks = pick_cluster_peaks(&cands);
+        assert_eq!(peaks, vec![2, 4]);
     }
 }
