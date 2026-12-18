@@ -27,11 +27,11 @@ enum Commands {
         /// Output directory root.
         #[arg(long, default_value = "YouTube-Learning")]
         output: PathBuf,
-        /// Baseline frame sampling interval in seconds.
-        #[arg(long, default_value_t = 15)]
+        /// Frame sampling interval in seconds (1 = 1 fps streaming pass).
+        #[arg(long, default_value_t = 1)]
         interval: u64,
         /// Maximum number of deduplicated visual frames to keep.
-        #[arg(long, default_value_t = 40)]
+        #[arg(long, default_value_t = 60)]
         max_frames: usize,
         /// Overwrite existing output folder for this video ID.
         #[arg(long)]

@@ -1,14 +1,15 @@
 use crate::model::{Chapter, FrameInfo, FrameKind, FrameSource, PipelineConfig};
 use crate::ocr::run_ocr;
 use crate::transcript::format_filename_timestamp;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use image::imageops::FilterType;
+use image::{DynamicImage, GrayImage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-/// Intermediate extracted frame before deduplication and classification.
+/// Intermediate extracted frame before deduplication, superset pruning, and classification.
 #[derive(Debug, Clone)]
 pub struct CandidateFrame {
     pub timestamp_secs: f64,
@@ -18,7 +19,7 @@ pub struct CandidateFrame {
     pub chapter_title: Option<String>,
 }
 
-/// Builds deduplicated timestamp targets combining chapters, visual cues, and baseline intervals.
+/// Plans timestamp targets (retained for unit testing and fallback seeking).
 pub fn plan_candidate_timestamps(
     duration_secs: f64,
     chapters: &[Chapter],
@@ -32,39 +33,29 @@ pub fn plan_candidate_timestamps(
         duration_secs
     };
 
-    // 1. Chapter starts (+4s to pass fade-in transitions).
     for ch in chapters {
         let ts = (ch.start_secs + 4.0).min(max_ts).max(0.0);
         targets.push((ts, FrameSource::ChapterStart));
     }
 
-    // 2. Visual cues from transcript (+1.5s when speaker points to screen).
     for &ts in visual_cue_timestamps {
         let target = (ts + 1.5).min(max_ts).max(0.0);
         targets.push((target, FrameSource::VisualCue));
     }
 
-    // 3. Baseline interval grid (capped at ~240 samples so long 4K lectures stay fast).
-    let interval = config.baseline_interval_secs.max(2) as f64;
-    let effective_interval = if duration_secs / interval > 240.0 {
-        (duration_secs / 240.0).ceil()
-    } else {
-        interval
-    };
-
-    let mut t = 3.0_f64.min(max_ts);
+    let interval = config.baseline_interval_secs.max(1) as f64;
+    let mut t = 0.0;
     while t <= max_ts {
         targets.push((t, FrameSource::Baseline));
-        t += effective_interval;
+        t += interval;
     }
 
     targets.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    // Merge targets within 2.5 seconds, preferring higher-signal sources.
     let mut merged: Vec<(f64, FrameSource)> = Vec::new();
     for (ts, src) in targets {
         if let Some(last) = merged.last_mut() {
-            if (ts - last.0).abs() < 2.5 {
+            if (ts - last.0).abs() < 0.8 {
                 if source_priority(src) > source_priority(last.1) {
                     last.1 = src;
                 }
@@ -85,69 +76,79 @@ fn source_priority(src: FrameSource) -> u8 {
     }
 }
 
-/// Extracts candidate frames from a local video file using fast `ffmpeg` seeking.
+/// Extracts frames in a single sequential `ffmpeg` pass (default `1 fps`), scaling to 1280px wide.
+/// Immediately assigns chapter titles and computes main-canvas dHash values.
 pub async fn extract_candidate_frames(
     video_path: &Path,
-    duration_secs: f64,
+    _duration_secs: f64,
     chapters: &[Chapter],
     visual_cue_timestamps: &[f64],
     config: &PipelineConfig,
     work_dir: &Path,
 ) -> Result<Vec<CandidateFrame>> {
     std::fs::create_dir_all(work_dir).context("Failed to create frame work dir")?;
-    let targets = plan_candidate_timestamps(duration_secs, chapters, visual_cue_timestamps, config);
 
-    let sem = Arc::new(Semaphore::new(4));
-    let mut handles = Vec::with_capacity(targets.len());
+    let interval = config.baseline_interval_secs.max(1);
+    let vf = format!("fps=1/{interval},scale=1280:-2");
+    let pattern = work_dir.join("sec_%05d.jpg");
 
-    for (idx, (ts, source)) in targets.into_iter().enumerate() {
-        let permit = sem.clone().acquire_owned().await?;
-        let vpath = video_path.to_path_buf();
-        let out_path = work_dir.join(format!("cand_{idx:04}.png"));
-        let ch_title = find_chapter_title(chapters, ts);
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(video_path)
+        .args(["-vf", &vf, "-q:v", "4"])
+        .arg(&pattern)
+        .output()
+        .await
+        .context("Failed to execute ffmpeg for 1fps streaming extraction")?;
 
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            let ts_arg = format!("{ts:.3}");
-            let output = Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-ss", &ts_arg, "-i"])
-                .arg(&vpath)
-                .args([
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=1280:-2",
-                    "-y",
-                ])
-                .arg(&out_path)
-                .output()
-                .await;
-
-            match output {
-                Ok(out) if out.status.success() && out_path.exists() => {
-                    if let Ok(dhash) = compute_dhash(&out_path) {
-                        return Some(CandidateFrame {
-                            timestamp_secs: ts,
-                            source,
-                            path: out_path,
-                            dhash,
-                            chapter_title: ch_title,
-                        });
-                    }
-                    None
-                }
-                _ => None,
-            }
-        }));
+    if !output.status.success() {
+        return Err(anyhow!(
+            "ffmpeg frame extraction failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
 
-    let mut candidates = Vec::new();
-    for h in handles {
-        if let Ok(Some(c)) = h.await {
-            candidates.push(c);
-        }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(work_dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("jpg"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+
+    let mut candidates = Vec::with_capacity(files.len());
+    for (idx, path) in files.into_iter().enumerate() {
+        let ts = (idx as f64) * (interval as f64);
+        let dhash = match compute_dhash_main_canvas(&path) {
+            Ok(h) => h,
+            Err(_) => continue,
+        };
+        let is_cue = visual_cue_timestamps
+            .iter()
+            .any(|&c| (c - ts).abs() <= interval as f64);
+        let is_chapter = chapters
+            .iter()
+            .any(|ch| (ch.start_secs - ts).abs() <= interval as f64);
+        let source = if is_chapter {
+            FrameSource::ChapterStart
+        } else if is_cue {
+            FrameSource::VisualCue
+        } else {
+            FrameSource::Baseline
+        };
+
+        candidates.push(CandidateFrame {
+            timestamp_secs: ts,
+            source,
+            path,
+            dhash,
+            chapter_title: find_chapter_title(chapters, ts),
+        });
     }
-    candidates.sort_by(|a, b| a.timestamp_secs.total_cmp(&b.timestamp_secs));
+
     Ok(candidates)
 }
 
@@ -158,15 +159,19 @@ fn find_chapter_title(chapters: &[Chapter], ts: f64) -> Option<String> {
         .map(|c| c.title.clone())
 }
 
-/// Computes a 64-bit difference hash (dHash) over a 9x8 grayscale downsample.
-pub fn compute_dhash(image_path: &Path) -> Result<u64> {
+/// Computes a 64-bit dHash over the top 85% of the frame so changing bottom captions
+/// do not create false-positive frame differences.
+pub fn compute_dhash_main_canvas(image_path: &Path) -> Result<u64> {
     let img = image::open(image_path)
         .with_context(|| format!("Failed to open image for dHash: {}", image_path.display()))?;
-    Ok(compute_dhash_from_image(&img))
+    let w = img.width();
+    let crop_h = ((img.height() as f64) * 0.85).round().max(16.0) as u32;
+    let cropped = img.crop_imm(0, 0, w, crop_h.min(img.height()));
+    Ok(compute_dhash_from_image(&cropped))
 }
 
 /// Computes 64-bit dHash directly from an in-memory `DynamicImage`.
-pub fn compute_dhash_from_image(img: &image::DynamicImage) -> u64 {
+pub fn compute_dhash_from_image(img: &DynamicImage) -> u64 {
     let gray = img.resize_exact(9, 8, FilterType::Triangle).to_luma8();
     let mut hash: u64 = 0;
     let mut bit = 0;
@@ -188,8 +193,102 @@ pub fn hamming_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
 
-/// Deduplicates near-identical frames while retaining intermediate visual stages,
-/// runs OCR, classifies frames, and saves final images to `images_dir`.
+/// Checks whether frame `curr` visually contains nearly all foreground content of `prev`
+/// at the same positions plus strictly more foreground additions (e.g. progressive code/drawing).
+pub fn is_visual_superset(prev: &GrayImage, curr: &GrayImage) -> bool {
+    let (w, h) = prev.dimensions();
+    if curr.dimensions() != (w, h) || w < 16 || h < 16 {
+        return false;
+    }
+
+    // Ignore bottom 15% subtitle band during structural comparison.
+    let eval_h = ((h as f64) * 0.85).round() as u32;
+    let bg_prev = estimate_bg_luma(prev, w, eval_h);
+    let bg_curr = estimate_bg_luma(curr, w, eval_h);
+
+    // If background polarity/color shifted noticeably, it's a new slide/scene rather than an addition.
+    if bg_prev.abs_diff(bg_curr) > 25 {
+        return false;
+    }
+
+    let threshold = 24u8;
+    let mut fg_prev = 0usize;
+    let mut fg_curr = 0usize;
+    let mut retained = 0usize;
+    let mut added = 0usize;
+
+    let is_fg = |img: &GrayImage, bg: u8, x: u32, y: u32| -> bool {
+        img.get_pixel(x, y)[0].abs_diff(bg) > threshold
+    };
+
+    for y in 1..eval_h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let p_fg = is_fg(prev, bg_prev, x, y);
+            let c_fg = is_fg(curr, bg_curr, x, y);
+            if p_fg {
+                fg_prev += 1;
+                if has_fg_neighbor(curr, bg_curr, x, y, threshold) {
+                    retained += 1;
+                }
+            }
+            if c_fg {
+                fg_curr += 1;
+                if !has_fg_neighbor(prev, bg_prev, x, y, threshold) {
+                    added += 1;
+                }
+            }
+        }
+    }
+
+    // A nearly empty frame is trivially superseded by a populated frame on the same background.
+    if fg_prev < 40 {
+        return fg_curr > fg_prev + 40;
+    }
+
+    let retention_ratio = retained as f64 / fg_prev as f64;
+    let min_addition = ((fg_prev as f64) * 0.04).max(35.0) as usize;
+    retention_ratio >= 0.86 && fg_curr > fg_prev && added >= min_addition
+}
+
+fn has_fg_neighbor(img: &GrayImage, bg: u8, cx: u32, cy: u32, threshold: u8) -> bool {
+    for dy in [-1i32, 0, 1] {
+        for dx in [-1i32, 0, 1] {
+            let nx = (cx as i32 + dx) as u32;
+            let ny = (cy as i32 + dy) as u32;
+            if img.get_pixel(nx, ny)[0].abs_diff(bg) > threshold {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn estimate_bg_luma(img: &GrayImage, w: u32, eval_h: u32) -> u8 {
+    let mut bins = [0usize; 32];
+    for y in (0..eval_h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let v = img.get_pixel(x, y)[0] >> 3;
+            bins[v as usize] += 1;
+        }
+    }
+    let best_bin = bins
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, &c)| c)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    ((best_bin as u8) << 3).saturating_add(4)
+}
+
+fn load_eval_gray(path: &Path) -> Option<GrayImage> {
+    let img = image::open(path).ok()?;
+    Some(img.resize_exact(320, 180, FilterType::Triangle).to_luma8())
+}
+
+/// Filters candidate frames in three fast steps before OCR:
+/// 1. Deduplicate consecutive near-identical frames via dHash (Step 3).
+/// 2. Prune intermediate frames superseded by cumulative additions (Step 2).
+/// 3. Run OCR and classify only the surviving frames, then save PNGs to `images_dir`.
 pub async fn select_and_classify_frames(
     candidates: Vec<CandidateFrame>,
     config: &PipelineConfig,
@@ -197,26 +296,45 @@ pub async fn select_and_classify_frames(
 ) -> Result<Vec<FrameInfo>> {
     std::fs::create_dir_all(images_dir).context("Failed to create images directory")?;
 
-    // Step 1: Perceptual-hash deduplication against the last kept frame and recent window.
+    // Step 1 (User's Step 3): Deduplicate identical/near-identical frames immediately.
     let mut deduped: Vec<CandidateFrame> = Vec::new();
     for cand in candidates {
         let is_dup = deduped
             .iter()
             .rev()
-            .take(5)
+            .take(3)
             .any(|kept| hamming_distance(kept.dhash, cand.dhash) <= config.dedup_hamming_threshold);
 
-        if !is_dup {
+        if is_dup {
+            let _ = std::fs::remove_file(&cand.path);
+        } else {
             deduped.push(cand);
         }
     }
 
-    // Step 2: Run OCR + visual classification concurrently, keeping bounded load.
-    let sem = Arc::new(Semaphore::new(4));
-    let mut analyzed = Vec::with_capacity(deduped.len());
-    let mut tasks = Vec::with_capacity(deduped.len());
-
+    // Step 2 (User's Step 2): Cumulative / visual-superset pruning within 60s windows.
+    let mut pruned: Vec<(CandidateFrame, Option<GrayImage>)> = Vec::new();
     for cand in deduped {
+        let curr_gray = load_eval_gray(&cand.path);
+        if let (Some((prev_cand, Some(prev_gray))), Some(ref cg)) = (pruned.last(), &curr_gray) {
+            let within_window = (cand.timestamp_secs - prev_cand.timestamp_secs) <= 60.0;
+            let same_chapter = prev_cand.chapter_title == cand.chapter_title;
+            if within_window && same_chapter && is_visual_superset(prev_gray, cg) {
+                let removed = pruned.pop().unwrap();
+                let _ = std::fs::remove_file(&removed.0.path);
+            }
+        }
+        pruned.push((cand, curr_gray));
+    }
+
+    let surviving: Vec<CandidateFrame> = pruned.into_iter().map(|(c, _)| c).collect();
+
+    // Step 3: Run OCR + visual classification concurrently on surviving frames only.
+    let sem = Arc::new(Semaphore::new(4));
+    let mut analyzed = Vec::with_capacity(surviving.len());
+    let mut tasks = Vec::with_capacity(surviving.len());
+
+    for cand in surviving {
         let permit = sem.clone().acquire_owned().await?;
         let do_ocr = config.run_ocr;
         tasks.push(tokio::spawn(async move {
@@ -233,11 +351,13 @@ pub async fn select_and_classify_frames(
         }
     }
 
-    // Step 3: Filter out low-value frames unless no higher-value frame exists in that chapter,
-    // and enforce `config.max_frames`.
+    // Step 4: Drop low-value talking-head frames without readable text, and enforce `max_frames`.
     let mut kept_indices = Vec::new();
     for (idx, (cand, ocr, kind)) in analyzed.iter().enumerate() {
-        if *kind != FrameKind::LowValue || !ocr.text.trim().is_empty() || cand.source == FrameSource::ChapterStart {
+        if *kind != FrameKind::LowValue
+            || !ocr.text.trim().is_empty()
+            || cand.source == FrameSource::ChapterStart
+        {
             kept_indices.push(idx);
         }
     }
@@ -265,8 +385,10 @@ pub async fn select_and_classify_frames(
 
         let filename = format!("{ts_slug}-{}-{label_slug}.png", kind.as_str());
         let dest = images_dir.join(&filename);
-        std::fs::copy(&cand.path, &dest)
-            .with_context(|| format!("Failed to copy frame to {}", dest.display()))?;
+        if let Ok(img) = image::open(&cand.path) {
+            img.save(&dest)
+                .with_context(|| format!("Failed to save frame PNG to {}", dest.display()))?;
+        }
 
         frames.push(FrameInfo {
             id: format!("frame-{seq:03}"),
@@ -445,5 +567,28 @@ mod tests {
         let targets = plan_candidate_timestamps(60.0, &chapters, &[22.0], &cfg);
         assert!(targets.iter().any(|(_, s)| *s == FrameSource::ChapterStart));
         assert!(targets.iter().any(|(_, s)| *s == FrameSource::VisualCue));
+    }
+
+    #[test]
+    fn superset_detects_progressive_additions_but_keeps_scene_changes() {
+        let mut a = GrayImage::from_pixel(160, 90, Luma([30]));
+        let mut b = a.clone();
+        // Draw existing block in both A and B.
+        for x in 10..60 {
+            a.put_pixel(x, 20, Luma([220]));
+            b.put_pixel(x, 20, Luma([220]));
+        }
+        // Add extra line in B.
+        for x in 10..90 {
+            b.put_pixel(x, 35, Luma([220]));
+        }
+        assert!(is_visual_superset(&a, &b));
+
+        // C moves the drawing elsewhere (scroll / new slide) -> NOT a superset.
+        let mut c = GrayImage::from_pixel(160, 90, Luma([30]));
+        for x in 70..130 {
+            c.put_pixel(x, 60, Luma([220]));
+        }
+        assert!(!is_visual_superset(&b, &c));
     }
 }

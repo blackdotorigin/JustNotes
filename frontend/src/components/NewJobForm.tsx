@@ -10,8 +10,8 @@ export const NewJobForm: React.FC<Props> = ({ onSubmit, submitting }) => {
   const [input, setInput] = useState("");
   const [localVideoPath, setLocalVideoPath] = useState("");
   const [preferredLang, setPreferredLang] = useState("en");
-  const [intervalSecs, setIntervalSecs] = useState(15);
-  const [maxFrames, setMaxFrames] = useState(40);
+  const [intervalSecs, setIntervalSecs] = useState(1);
+  const [maxFrames, setMaxFrames] = useState(60);
   const [runOcr, setRunOcr] = useState(true);
   const [overwrite, setOverwrite] = useState(true);
 
