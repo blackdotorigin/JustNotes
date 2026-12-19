@@ -1,7 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use justnotes_core::input::check_tools;
 use justnotes_core::{run_pipeline, PipelineConfig, PipelineProgress};
+use std::io::Read;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
@@ -21,7 +22,7 @@ enum Commands {
         /// Optional local video file path when `input` is a YouTube URL.
         #[arg(long)]
         video: Option<PathBuf>,
-        /// Preferred subtitle language (e.g. en, hi).
+        /// Preferred subtitle language (e.g. en, hi, hinglish).
         #[arg(long, default_value = "en")]
         lang: String,
         /// Output directory root.
@@ -46,8 +47,66 @@ enum Commands {
         #[arg(long)]
         allow_fallback_lang: bool,
     },
+    /// Create or list standalone Markdown notes without opening the UI.
+    Note {
+        #[command(subcommand)]
+        action: NoteAction,
+    },
     /// Check availability of external prerequisites (yt-dlp, ffmpeg, ffprobe, tesseract).
     Check,
+}
+
+#[derive(Subcommand, Debug)]
+enum NoteAction {
+    /// Create a new standalone Markdown note inside `<output>/notes/<slug>.md`.
+    New {
+        /// Note title (becomes the `# Title` heading if not already in the body).
+        title: String,
+        /// Optional inline Markdown body (use `--file` or stdin for multi-line content).
+        #[arg(long)]
+        body: Option<String>,
+        /// Read Markdown content from an existing file.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Read Markdown content from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Output directory root containing `notes/`.
+        #[arg(long, default_value = "YouTube-Learning")]
+        output: PathBuf,
+        /// Overwrite an existing note with the same slug.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// List standalone Markdown notes in `<output>/notes/`.
+    List {
+        /// Output directory root containing `notes/`.
+        #[arg(long, default_value = "YouTube-Learning")]
+        output: PathBuf,
+    },
+}
+
+fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 52 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "untitled-note".to_string()
+    } else {
+        trimmed
+    }
 }
 
 #[tokio::main]
@@ -65,6 +124,72 @@ async fn main() -> Result<()> {
             let tools = check_tools().await;
             println!("{}", serde_json::to_string_pretty(&tools)?);
         }
+        Commands::Note { action } => match action {
+            NoteAction::New {
+                title,
+                body,
+                file,
+                stdin,
+                output,
+                overwrite,
+            } => {
+                let notes_dir = output.join("notes");
+                std::fs::create_dir_all(&notes_dir)?;
+                let base_slug = slugify(&title);
+                let mut slug = base_slug.clone();
+                let mut path = notes_dir.join(format!("{slug}.md"));
+                if path.exists() && !overwrite {
+                    let mut n = 2usize;
+                    while path.exists() {
+                        slug = format!("{base_slug}-{n}");
+                        path = notes_dir.join(format!("{slug}.md"));
+                        n += 1;
+                    }
+                }
+
+                let content = if let Some(src) = file {
+                    std::fs::read_to_string(&src)
+                        .with_context(|| format!("Failed to read {}", src.display()))?
+                } else if stdin {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                } else if let Some(inline) = body {
+                    if inline.trim_start().starts_with("# ") {
+                        inline
+                    } else {
+                        format!("# {title}\n\n{inline}\n")
+                    }
+                } else {
+                    format!(
+                        "# {title}\n\n| Topic | Notes | Status |\n| :--- | :--- | :--- |\n| | | |\n\n```text\n\n```\n"
+                    )
+                };
+
+                std::fs::write(&path, &content)?;
+                println!("Created note: {}", path.display());
+            }
+            NoteAction::List { output } => {
+                let notes_dir = output.join("notes");
+                if !notes_dir.exists() {
+                    println!("No notes found in {}", notes_dir.display());
+                    return Ok(());
+                }
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(&notes_dir)?
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("md"))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                entries.sort();
+                for p in entries {
+                    println!("{}", p.display());
+                }
+            }
+        },
         Commands::Run {
             input,
             video,
@@ -107,7 +232,11 @@ async fn main() -> Result<()> {
             println!("Kept visual frames: {}", pack.frames.len());
             println!(
                 "QA Status: {}",
-                if pack.qa_report.passed { "PASSED" } else { "WARNINGS" }
+                if pack.qa_report.passed {
+                    "PASSED"
+                } else {
+                    "WARNINGS"
+                }
             );
             for w in &pack.qa_report.warnings {
                 println!("Warning: {w}");

@@ -31,6 +31,8 @@ export interface PackSummary {
   transcript_language: string | null;
   frame_count: number;
   processed_at: string;
+  is_custom_note: boolean;
+  file_path: string | null;
 }
 
 export interface Chapter {
@@ -68,6 +70,15 @@ export interface FrameInfo {
   chapter_title: string | null;
 }
 
+export type DocSection = "notes" | "diagrams" | "code";
+export type ThemeId = "light" | "paper" | "nord" | "dark";
+
+export interface BacklinkItem {
+  video_id: string;
+  title: string;
+  is_custom_note: boolean;
+}
+
 export interface PackDetail {
   metadata: VideoMetadata;
   frames: FrameInfo[];
@@ -75,6 +86,9 @@ export interface PackDetail {
   diagrams_md: string;
   code_snippets_md: string;
   quality_report_md: string;
+  is_custom_note: boolean;
+  file_path: string | null;
+  backlinks: BacklinkItem[];
 }
 
 export interface CreateJobPayload {
@@ -87,4 +101,15 @@ export interface CreateJobPayload {
   allow_video_download?: boolean;
   strict_lang?: boolean;
   run_ocr?: boolean;
+}
+
+export interface CreateNotePayload {
+  title: string;
+  content?: string;
+}
+
+export interface UpdatePackPayload {
+  section?: DocSection;
+  content: string;
+  title?: string;
 }

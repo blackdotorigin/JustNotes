@@ -1,4 +1,12 @@
-import type { CreateJobPayload, JobRecord, PackDetail, PackSummary, ToolAvailability } from "./types";
+import type {
+  CreateJobPayload,
+  CreateNotePayload,
+  JobRecord,
+  PackDetail,
+  PackSummary,
+  ToolAvailability,
+  UpdatePackPayload
+} from "./types";
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -30,5 +38,27 @@ export function createJob(payload: CreateJobPayload): Promise<JobRecord> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
+  });
+}
+
+export function createNote(payload: CreateNotePayload): Promise<PackDetail> {
+  return jsonFetch("/api/notes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+}
+
+export function updatePack(videoId: string, payload: UpdatePackPayload): Promise<{ status: string; title?: string }> {
+  return jsonFetch(`/api/packs/${encodeURIComponent(videoId)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+}
+
+export function deletePack(videoId: string): Promise<{ status: string }> {
+  return jsonFetch(`/api/packs/${encodeURIComponent(videoId)}`, {
+    method: "DELETE"
   });
 }
