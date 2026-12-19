@@ -2,6 +2,7 @@ pub mod align;
 pub mod artifacts;
 pub mod frames;
 pub mod input;
+pub mod llm;
 pub mod model;
 pub mod ocr;
 pub mod pipeline;

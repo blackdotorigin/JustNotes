@@ -2,9 +2,36 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, Luma, RgbImage};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
+use uuid::Uuid;
+
+static TESSERACT_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Process-wide semaphore limiting concurrent `tesseract` OS processes across all jobs.
+pub fn global_tesseract_semaphore() -> Arc<Semaphore> {
+    TESSERACT_SEM
+        .get_or_init(|| {
+            let max = std::env::var("JUSTNOTES_TESSERACT_CONCURRENCY")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n >= 1 && n <= 32)
+                .unwrap_or(4);
+            Arc::new(Semaphore::new(max))
+        })
+        .clone()
+}
+
+/// Removes temporary OCR PNG files even if a task panics, times out, or is cancelled.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// Result of running OCR on a captured frame.
 #[derive(Debug, Clone)]
@@ -55,8 +82,11 @@ pub async fn run_ocr(image_path: &Path, enabled: bool) -> OcrResult {
         };
     }
 
-    let temp_pre = preprocess_for_ocr(image_path);
-    let ocr_target = temp_pre.as_deref().unwrap_or(image_path);
+    let temp_pre = preprocess_for_ocr(image_path).map(TempFileGuard);
+    let ocr_target = temp_pre
+        .as_ref()
+        .map(|g| g.0.as_path())
+        .unwrap_or(image_path);
     let lang = resolve_tess_lang().await;
 
     let (res6, res3) = tokio::join!(
@@ -64,9 +94,7 @@ pub async fn run_ocr(image_path: &Path, enabled: bool) -> OcrResult {
         run_tesseract_tsv(ocr_target, lang, "3"),
     );
 
-    if let Some(ref tmp) = temp_pre {
-        let _ = std::fs::remove_file(tmp);
-    }
+    drop(temp_pre);
 
     let best = match (res6, res3) {
         (Ok(a), Ok(b)) => {
@@ -104,6 +132,11 @@ async fn run_tesseract_tsv(
     lang: &str,
     psm: &str,
 ) -> Result<TsvParseResult, String> {
+    let _permit = global_tesseract_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|e| format!("Tesseract semaphore closed: {e}"))?;
+
     let fut = Command::new("tesseract")
         .env("OMP_THREAD_LIMIT", "1")
         .arg(image_path)
@@ -229,8 +262,11 @@ fn preprocess_for_ocr(image_path: &Path) -> Option<PathBuf> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("frame");
-    let tmp_path =
-        std::env::temp_dir().join(format!("justnotes_ocr_{stem}_{}.png", std::process::id()));
+    let tmp_path = std::env::temp_dir().join(format!(
+        "justnotes_ocr_{stem}_{}_{}.png",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
     preprocessed.save(&tmp_path).ok()?;
     Some(tmp_path)
 }

@@ -8,7 +8,8 @@ frontend/dist/
 *.tsbuildinfo
 .vite/
 
-# Generated study outputs & media caches
+# App data & media caches
+data/
 YouTube-Learning/
 output/
 *.webm

@@ -344,7 +344,7 @@ fn render_code_snippets(metadata: &VideoMetadata, frames: &[FrameInfo]) -> Strin
 
     let code_frames: Vec<&FrameInfo> = frames
         .iter()
-        .filter(|f| f.kind == FrameKind::Code)
+        .filter(|f| f.kind == FrameKind::Code && !(f.ai_cleaned && f.ocr_text.trim().is_empty()))
         .collect();
 
     if code_frames.is_empty() {
@@ -408,6 +408,8 @@ mod tests {
             dhash: 0,
             kind: FrameKind::Code,
             ocr_text: text.to_string(),
+            raw_ocr_text: None,
+            ai_cleaned: false,
             ocr_confidence_note: None,
             aligned_cues: Vec::new(),
             chapter_title: Some("Methods".into()),

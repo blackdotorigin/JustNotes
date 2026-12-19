@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileText,
+  LogOut,
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   Search,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
+  UploadCloud,
   X,
   Youtube
 } from "lucide-react";
@@ -15,27 +19,42 @@ import {
   createJob,
   createNote,
   deletePack,
+  fetchAiSettings,
+  fetchCurrentUser,
   fetchJobs,
   fetchPackDetail,
   fetchPacks,
-  fetchTools
+  logoutAccount,
+  setUnauthorizedHandler
 } from "./api";
+import {
+  clearLocalStore,
+  deletePackLocal,
+  getPackLocal,
+  getSummariesLocal,
+  savePackLocal,
+  saveSummariesLocal
+} from "./lib/localStore";
+import { AdminModal } from "./components/AdminModal";
+import { AiSettingsModal } from "./components/AiSettingsModal";
+import { AuthPage } from "./components/AuthPage";
 import { DocumentView } from "./components/DocumentView";
 import { ImportModal } from "./components/ImportModal";
 import type {
+  AiSettings,
+  AuthUser,
   CreateJobPayload,
   JobRecord,
   PackDetail,
   PackSummary,
-  ThemeId,
-  ToolAvailability
+  ThemeId
 } from "./types";
 
 const THEME_OPTIONS: { id: ThemeId; label: string; color: string }[] = [
-  { id: "light", label: "Light", color: "#ffffff" },
-  { id: "paper", label: "Paper", color: "#fbf7ef" },
-  { id: "nord", label: "Slate", color: "#eef2f7" },
-  { id: "dark", label: "Dark", color: "#191919" }
+  { id: "light", label: "Sage", color: "#EEF3EE" },
+  { id: "paper", label: "Blush", color: "#FBE6D7" },
+  { id: "nord", label: "Mist", color: "#E6EEF1" },
+  { id: "dark", label: "Night", color: "#151D21" }
 ];
 
 function extractTitleFromMarkdown(content: string, filename: string): string {
@@ -50,7 +69,7 @@ function extractTitleFromMarkdown(content: string, filename: string): string {
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeId>(() => {
     const saved = window.localStorage.getItem("justnotes-theme") as ThemeId | null;
-    return saved && ["light", "paper", "nord", "dark"].includes(saved) ? saved : "paper";
+    return saved && ["light", "paper", "nord", "dark"].includes(saved) ? saved : "light";
   });
   const [coloredHeadings, setColoredHeadings] = useState<boolean>(() => {
     const saved = window.localStorage.getItem("justnotes-colored-headings");
@@ -58,13 +77,19 @@ export const App: React.FC = () => {
   });
   const [themeOpen, setThemeOpen] = useState(false);
 
+  const [authChecking, setAuthChecking] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [adminOpen, setAdminOpen] = useState(false);
+
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [search, setSearch] = useState("");
-  const [tools, setTools] = useState<ToolAvailability | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [packs, setPacks] = useState<PackSummary[]>([]);
   const [selectedPack, setSelectedPack] = useState<PackDetail | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [importTab, setImportTab] = useState<"youtube" | "upload">("upload");
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiSettings, setAiSettings] = useState<AiSettings | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -82,35 +107,97 @@ export const App: React.FC = () => {
     window.localStorage.setItem("justnotes-colored-headings", String(coloredHeadings));
   }, [coloredHeadings]);
 
+  const clearWorkspaceState = useCallback(() => {
+    setJobs([]);
+    setPacks([]);
+    setSelectedPack(null);
+    setAiSettings(null);
+    setImportOpen(false);
+    setAiOpen(false);
+    setAdminOpen(false);
+    setSearch("");
+    setError(null);
+    void clearLocalStore();
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null);
+      clearWorkspaceState();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearWorkspaceState]);
+
+  useEffect(() => {
+    let active = true;
+    fetchCurrentUser()
+      .then((res) => {
+        if (active) setUser(res.user);
+      })
+      .catch(() => {
+        if (active) setUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const refreshLists = useCallback(async () => {
+    if (!user) return;
     try {
       const [j, p] = await Promise.all([fetchJobs(), fetchPacks()]);
       setJobs(j);
       setPacks(p);
+      void saveSummariesLocal(p);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to reach backend API");
     }
-  }, []);
+  }, [user]);
 
   useEffect(() => {
-    fetchTools().then(setTools).catch(() => null);
+    if (!user) return;
+    // Instant client-side hydration from IndexedDB before background server sync.
+    void getSummariesLocal().then((cached) => {
+      if (cached && cached.length > 0) {
+        setPacks((prev) => (prev.length === 0 ? cached : prev));
+      }
+    });
+    fetchAiSettings().then(setAiSettings).catch(() => null);
     void refreshLists();
-  }, [refreshLists]);
+  }, [user, refreshLists]);
 
   useEffect(() => {
+    if (!user) return;
     const hasRunning = jobs.some((j) => j.state === "running");
     if (!hasRunning) return;
     const timer = window.setInterval(() => void refreshLists(), 1500);
     return () => window.clearInterval(timer);
-  }, [jobs, refreshLists]);
+  }, [user, jobs, refreshLists]);
+
+  const handleLogout = async () => {
+    await logoutAccount();
+    setUser(null);
+    clearWorkspaceState();
+  };
 
   const handleSelectPack = async (videoId: string) => {
+    setError(null);
+    // Render immediately from client-side IndexedDB cache, then sync fresh copy in background.
+    const cached = await getPackLocal(videoId);
+    if (cached) {
+      setSelectedPack(cached);
+    }
     try {
-      setError(null);
       const detail = await fetchPackDetail(videoId);
       setSelectedPack(detail);
+      void savePackLocal(detail);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load note");
+      if (!cached) {
+        setError(err instanceof Error ? err.message : "Failed to load note");
+      }
     }
   };
 
@@ -123,6 +210,7 @@ export const App: React.FC = () => {
         content:
           `# ${noteTitle}\n\nWrite Markdown directly, type \`/\` for tables & code blocks, or type \`[[\` to link another note.\n\n| Topic | Notes | Status |\n| :--- | :--- | :--- |\n| | | |\n`
       });
+      void savePackLocal(created);
       await refreshLists();
       setSelectedPack(created);
     } catch (err) {
@@ -146,6 +234,7 @@ export const App: React.FC = () => {
         const content = await file.text();
         const title = extractTitleFromMarkdown(content, file.name);
         lastCreated = await createNote({ title, content });
+        void savePackLocal(lastCreated);
       }
       await refreshLists();
       if (lastCreated) {
@@ -204,6 +293,7 @@ export const App: React.FC = () => {
     try {
       setError(null);
       await deletePack(id);
+      void deletePackLocal(id);
       if (selectedPack?.metadata.video_id === id) {
         setSelectedPack(null);
       }
@@ -226,12 +316,36 @@ export const App: React.FC = () => {
 
   const customNotes = filtered.filter((p) => p.is_custom_note);
   const videoPacks = filtered.filter((p) => !p.is_custom_note);
-  const allToolsReady = tools
-    ? tools.yt_dlp && tools.ffmpeg && tools.ffprobe && tools.tesseract
-    : false;
-  const missingTools = tools
-    ? (["yt_dlp", "ffmpeg", "ffprobe", "tesseract"] as const).filter((k) => !tools[k])
-    : [];
+
+  const userInitials = user
+    ? user.display_name
+        .split(/\s+/)
+        .map((p) => p[0]?.toUpperCase() || "")
+        .join("")
+        .slice(0, 2) || "U"
+    : "U";
+
+  if (authChecking) {
+    return (
+      <div className="auth-loading">
+        <div className="auth-brand-mark">J</div>
+        <span>Loading JustNotes...</span>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthPage
+        theme={theme}
+        onThemeChange={setTheme}
+        onAuthenticated={(u) => {
+          clearWorkspaceState();
+          setUser(u);
+        }}
+      />
+    );
+  }
 
   return (
     <div
@@ -341,10 +455,43 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="sidebar-action-btn"
-            onClick={() => setImportOpen(true)}
+            onClick={() => {
+              setImportTab("youtube");
+              setImportOpen(true);
+            }}
           >
             <Youtube size={15} />
             Import YouTube
+          </button>
+          <button
+            type="button"
+            className="sidebar-action-btn"
+            onClick={() => {
+              setImportTab("upload");
+              setImportOpen(true);
+            }}
+          >
+            <UploadCloud size={15} />
+            Upload video
+          </button>
+          <button
+            type="button"
+            className="sidebar-action-btn"
+            onClick={() => setAiOpen(true)}
+          >
+            <Sparkles size={15} />
+            <span className="sidebar-action-label">
+              {aiSettings && (aiSettings.has_api_key || aiSettings.is_local)
+                ? `AI: ${aiSettings.provider}`
+                : "Connect AI"}
+            </span>
+            {aiSettings && (aiSettings.has_api_key || aiSettings.is_local) && (
+              <span
+                className="dot"
+                style={{ marginLeft: "auto" }}
+                title={`Model: ${aiSettings.model}`}
+              />
+            )}
           </button>
         </div>
 
@@ -448,21 +595,37 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        <div
-          className="sidebar-footer"
-          title={
-            allToolsReady
-              ? "yt-dlp, ffmpeg, ffprobe, and tesseract are ready"
-              : missingTools.length > 0
-              ? `Missing: ${missingTools.join(", ")}`
-              : "Checking tools..."
-          }
-        >
-          <span className="tool-status-dot">
-            <span className={`dot ${allToolsReady ? "" : "warn"}`} />
-            {allToolsReady ? "Pipeline ready" : tools ? `${missingTools.length} missing` : "Connecting..."}
-          </span>
-          <span>Local .md</span>
+        <div className="sidebar-user-bar">
+          <div className="sidebar-user-info">
+            <span className="user-avatar">{userInitials}</span>
+            <div className="user-meta">
+              <strong title={user.email}>{user.display_name}</strong>
+              <span className={`role-pill ${user.role === "admin" ? "admin" : "user"}`}>
+                {user.role}
+              </span>
+            </div>
+          </div>
+          <div className="sidebar-user-actions">
+            {user.role === "admin" && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setAdminOpen(true)}
+                title="Admin RBAC console"
+              >
+                <ShieldCheck size={15} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="logout-pill-btn"
+              onClick={() => void handleLogout()}
+              title="Sign out"
+            >
+              <LogOut size={13} />
+              <span>Logout</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -470,8 +633,15 @@ export const App: React.FC = () => {
         <DocumentView
           pack={selectedPack}
           allItems={packs}
+          aiConfigured={Boolean(aiSettings && (aiSettings.has_api_key || aiSettings.is_local))}
           sidebarOpen={sidebarOpen}
           onOpenSidebar={() => setSidebarOpen(true)}
+          onOpenAiSettings={() => setAiOpen(true)}
+          onPackUpdated={(updated) => {
+            setSelectedPack(updated);
+            void savePackLocal(updated);
+            void refreshLists();
+          }}
           onNavigateNote={(id) => void handleSelectPack(id)}
           onCreateLinkedNote={(title) => void handleCreateNote(title)}
           onPackMutated={() => void refreshLists()}
@@ -514,11 +684,10 @@ export const App: React.FC = () => {
               >
                 J
               </div>
-              <h2>Your calm Markdown workspace</h2>
+              <h2>Make room for your ideas</h2>
               <p>
-                Drag &amp; drop any <code>.md</code> file onto this window, write notes with{" "}
-                <code>[[wiki-links]]</code>, tables, and code blocks—or use the CLI without opening
-                the UI.
+                Create a note, drop a <code>.md</code> file, or import a lecture to build clean
+                notes, code snippets, and visual diagrams.
               </p>
               <div className="empty-actions">
                 <button type="button" className="accent-btn" onClick={() => void handleCreateNote()}>
@@ -531,8 +700,25 @@ export const App: React.FC = () => {
                 >
                   <Upload size={15} /> Import .md file
                 </button>
-                <button type="button" className="subtle-btn" onClick={() => setImportOpen(true)}>
+                <button
+                  type="button"
+                  className="subtle-btn"
+                  onClick={() => {
+                    setImportTab("youtube");
+                    setImportOpen(true);
+                  }}
+                >
                   <Youtube size={15} /> Import YouTube
+                </button>
+                <button
+                  type="button"
+                  className="subtle-btn"
+                  onClick={() => {
+                    setImportTab("upload");
+                    setImportOpen(true);
+                  }}
+                >
+                  <UploadCloud size={15} /> Upload video
                 </button>
               </div>
             </div>
@@ -544,16 +730,28 @@ export const App: React.FC = () => {
         <div className="drop-overlay">
           <Upload size={38} color="var(--accent)" />
           <h3>Drop your .md file to import</h3>
-          <p>Added straight to YouTube-Learning/notes/ and opened in JustNotes</p>
+          <p>Added straight to your notes</p>
         </div>
       )}
 
       {importOpen && (
         <ImportModal
+          initialTab={importTab}
           onSubmit={handleCreateJob}
           onClose={() => setImportOpen(false)}
           submitting={submitting}
         />
+      )}
+
+      {aiOpen && (
+        <AiSettingsModal
+          onClose={() => setAiOpen(false)}
+          onSaved={(saved) => setAiSettings(saved)}
+        />
+      )}
+
+      {adminOpen && (
+        <AdminModal currentUser={user} onClose={() => setAdminOpen(false)} />
       )}
     </div>
   );

@@ -7,7 +7,7 @@ use image::{DynamicImage, GrayImage};
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -16,14 +16,32 @@ const LOWRES_W: u32 = 320;
 const LOWRES_H: u32 = 180;
 const LOWRES_BYTES: usize = (LOWRES_W * LOWRES_H) as usize;
 
+static FFMPEG_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Process-wide semaphore limiting concurrent `ffmpeg` processes across all jobs.
+pub fn global_ffmpeg_semaphore() -> Arc<Semaphore> {
+    FFMPEG_SEM
+        .get_or_init(|| {
+            let max = std::env::var("JUSTNOTES_FFMPEG_CONCURRENCY")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n >= 1 && n <= 32)
+                .unwrap_or(4);
+            Arc::new(Semaphore::new(max))
+        })
+        .clone()
+}
+
 /// Low-resolution 0.5s frame sample computed in memory from a single sequential decode pass.
+/// `gray` is populated only for shortlisted candidate indices right before deduplication,
+/// keeping RAM usage minimal (~32 bytes/sample instead of ~58 KB/sample) with identical math.
 #[derive(Debug, Clone)]
 pub struct LowResSample {
     pub timestamp_secs: f64,
     pub dhash: u64,
     pub fg_score: usize,
     pub diff_from_prev: f64,
-    pub gray: GrayImage,
+    pub gray: Option<GrayImage>,
 }
 
 /// Intermediate extracted high-resolution frame before OCR and classification.
@@ -96,7 +114,7 @@ fn source_priority(src: FrameSource) -> u8 {
 
 /// Runs a single sequential low-res decode (`2 fps`, `320x180` gray) piped via stdout (zero temp disk)
 /// and FFmpeg scene-change detection in parallel, then selects settled + complete peaks and
-/// re-extracts only the chosen timestamps at full `1280px` resolution (cached + 8x concurrency).
+/// re-extracts only the chosen timestamps at full `1280px` resolution using the global FFmpeg semaphore.
 pub async fn extract_candidate_frames(
     video_path: &Path,
     duration_secs: f64,
@@ -106,18 +124,12 @@ pub async fn extract_candidate_frames(
     work_dir: &Path,
 ) -> Result<Vec<CandidateFrame>> {
     std::fs::create_dir_all(work_dir).context("Failed to create frame work dir")?;
-    let cache_dir = work_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|root| root.join("_frame_cache"))
-        .unwrap_or_else(|| work_dir.to_path_buf());
-    std::fs::create_dir_all(&cache_dir).ok();
 
     let (samples_res, scene_ts) = tokio::join!(
         decode_lowres_stream(video_path),
         detect_scene_changes(video_path, config.scene_threshold),
     );
-    let samples = samples_res?;
+    let mut samples = samples_res?;
     if samples.is_empty() {
         return Ok(Vec::new());
     }
@@ -175,7 +187,11 @@ pub async fn extract_candidate_frames(
         }
     }
 
-    // 5. Deduplicate via dHash + pixel-diff check, always keeping the MOST COMPLETE frame.
+    // 5. Populate low-res gray buffers ONLY for shortlisted indices (typically ~80-150 frames
+    // instead of thousands), then deduplicate via dHash + exact pixel-diff + superset check.
+    let chosen_indices: Vec<usize> = chosen.keys().copied().collect();
+    populate_chosen_grays(video_path, &mut samples, &chosen_indices).await;
+
     let kept_indices = deduplicate_keeping_most_complete(
         &samples,
         &chosen,
@@ -183,10 +199,9 @@ pub async fn extract_candidate_frames(
         config.max_frames,
     );
 
-    // 6. Targeted HD re-extraction ONLY for the chosen timestamps (concurrency 8 + local cache).
-    let sem = Arc::new(Semaphore::new(8));
+    // 6. Targeted HD re-extraction ONLY for the chosen timestamps (global FFmpeg semaphore).
+    let sem = global_ffmpeg_semaphore();
     let mut handles = Vec::with_capacity(kept_indices.len());
-    let video_tag = sanitize_tag(video_path);
 
     for (idx, src) in kept_indices {
         let sample = &samples[idx];
@@ -198,24 +213,10 @@ pub async fn extract_candidate_frames(
         let permit = sem.clone().acquire_owned().await?;
         let vpath = video_path.to_path_buf();
         let ts_ms = (ts * 1000.0).round() as u64;
-        let cached_png = cache_dir.join(format!("{video_tag}_{ts_ms:08}.png"));
         let out_path = work_dir.join(format!("hd_{ts_ms:08}.png"));
 
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            if cached_png.exists() && cached_png.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                if std::fs::copy(&cached_png, &out_path).is_ok() {
-                    return Some(CandidateFrame {
-                        timestamp_secs: ts,
-                        source: src,
-                        path: out_path,
-                        dhash,
-                        fg_score,
-                        chapter_title: ch_title,
-                    });
-                }
-            }
-
             let ts_arg = format!("{ts:.3}");
             let output = Command::new("ffmpeg")
                 .args(["-hide_banner", "-loglevel", "error", "-ss", &ts_arg, "-i"])
@@ -226,17 +227,14 @@ pub async fn extract_candidate_frames(
                 .await;
 
             match output {
-                Ok(out) if out.status.success() && out_path.exists() => {
-                    let _ = std::fs::copy(&out_path, &cached_png);
-                    Some(CandidateFrame {
-                        timestamp_secs: ts,
-                        source: src,
-                        path: out_path,
-                        dhash,
-                        fg_score,
-                        chapter_title: ch_title,
-                    })
-                }
+                Ok(out) if out.status.success() && out_path.exists() => Some(CandidateFrame {
+                    timestamp_secs: ts,
+                    source: src,
+                    path: out_path,
+                    dhash,
+                    fg_score,
+                    chapter_title: ch_title,
+                }),
                 _ => None,
             }
         }));
@@ -252,21 +250,63 @@ pub async fn extract_candidate_frames(
     Ok(candidates)
 }
 
-fn sanitize_tag(path: &Path) -> String {
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("vid");
-    let clean: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let tail_start = clean.len().saturating_sub(24);
-    clean[tail_start..].to_string()
+/// Fetches 320×180 grayscale buffers only for shortlisted candidate indices using the global FFmpeg semaphore.
+async fn populate_chosen_grays(video_path: &Path, samples: &mut [LowResSample], indices: &[usize]) {
+    let sem = global_ffmpeg_semaphore();
+    let mut handles = Vec::with_capacity(indices.len());
+
+    for &idx in indices {
+        let Some(sample) = samples.get(idx) else {
+            continue;
+        };
+        let ts = sample.timestamp_secs;
+        let vpath = video_path.to_path_buf();
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let ts_arg = format!("{ts:.3}");
+            let out = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-ss", &ts_arg, "-i"])
+                .arg(&vpath)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=320:180,format=gray",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "gray",
+                    "pipe:1",
+                ])
+                .output()
+                .await
+                .ok()?;
+            if !out.status.success() || out.stdout.len() < LOWRES_BYTES {
+                return None;
+            }
+            let raw = out.stdout[..LOWRES_BYTES].to_vec();
+            let gray = GrayImage::from_raw(LOWRES_W, LOWRES_H, raw)?;
+            Some((idx, gray))
+        }));
+    }
+
+    for h in handles {
+        if let Ok(Some((idx, gray))) = h.await {
+            if let Some(s) = samples.get_mut(idx) {
+                s.gray = Some(gray);
+            }
+        }
+    }
 }
 
 /// Decodes video once at `2 fps` (`320x180` grayscale) piped directly into memory.
+/// Only keeps the previous frame's `GrayImage` in RAM (>95% less memory for long videos).
 async fn decode_lowres_stream(video_path: &Path) -> Result<Vec<LowResSample>> {
+    let _permit = global_ffmpeg_semaphore().acquire_owned().await?;
     let mut child = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(video_path)
@@ -320,7 +360,7 @@ async fn decode_lowres_stream(video_path: &Path) -> Result<Vec<LowResSample>> {
             dhash,
             fg_score,
             diff_from_prev,
-            gray: gray.clone(),
+            gray: None,
         });
         prev_gray = Some(gray);
         idx += 1;
@@ -336,6 +376,9 @@ async fn decode_lowres_stream(video_path: &Path) -> Result<Vec<LowResSample>> {
 
 /// Runs FFmpeg's `select='gt(scene,threshold)'` filter to find major visual transitions.
 async fn detect_scene_changes(video_path: &Path, threshold: f64) -> Vec<f64> {
+    let Ok(_permit) = global_ffmpeg_semaphore().acquire_owned().await else {
+        return Vec::new();
+    };
     let vf = format!("scale=320:-2,select='gt(scene,{threshold:.2})',showinfo");
     let output = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "info", "-i"])
@@ -423,7 +466,10 @@ pub fn deduplicate_keeping_most_complete(
             .map(|&(prev_idx, _)| {
                 let p = &samples[prev_idx];
                 let d_match = hamming_distance(p.dhash, s.dhash) <= hamming_thresh;
-                let p_match = pixel_diff_ratio(&p.gray, &s.gray) < 0.025;
+                let p_match = match (p.gray.as_ref(), s.gray.as_ref()) {
+                    (Some(pg), Some(sg)) => pixel_diff_ratio(pg, sg) < 0.025,
+                    _ => false,
+                };
                 d_match || p_match
             })
             .unwrap_or(false);
@@ -463,7 +509,11 @@ pub fn deduplicate_keeping_most_complete(
     for (idx, src) in kept.drain(..) {
         if let Some(&(prev_idx, _)) = pruned.last() {
             let dt = samples[idx].timestamp_secs - samples[prev_idx].timestamp_secs;
-            if dt <= 60.0 && is_visual_superset(&samples[prev_idx].gray, &samples[idx].gray) {
+            let superset = match (samples[prev_idx].gray.as_ref(), samples[idx].gray.as_ref()) {
+                (Some(pg), Some(cg)) => is_visual_superset(pg, cg),
+                _ => false,
+            };
+            if dt <= 60.0 && superset {
                 pruned.pop();
             }
         }
@@ -739,8 +789,11 @@ pub async fn select_and_classify_frames(
 
         let filename = format!("{ts_slug}-{}-{label_slug}.png", kind.as_str());
         let dest = images_dir.join(&filename);
-        std::fs::copy(&cand.path, &dest)
-            .with_context(|| format!("Failed to save frame PNG to {}", dest.display()))?;
+        if std::fs::rename(&cand.path, &dest).is_err() {
+            std::fs::copy(&cand.path, &dest)
+                .with_context(|| format!("Failed to save frame PNG to {}", dest.display()))?;
+            let _ = std::fs::remove_file(&cand.path);
+        }
 
         frames.push(FrameInfo {
             id: format!("frame-{seq:03}"),
@@ -751,6 +804,8 @@ pub async fn select_and_classify_frames(
             dhash: cand.dhash,
             kind: *kind,
             ocr_text: ocr.text.clone(),
+            raw_ocr_text: None,
+            ai_cleaned: false,
             ocr_confidence_note: ocr.confidence_note.clone(),
             aligned_cues: Vec::new(),
             chapter_title: cand.chapter_title.clone(),
@@ -915,21 +970,21 @@ mod tests {
                 dhash: 0,
                 fg_score: 10,
                 diff_from_prev: 0.10,
-                gray: blank.clone(),
+                gray: Some(blank.clone()),
             },
             LowResSample {
                 timestamp_secs: 0.5,
                 dhash: 1,
                 fg_score: 120,
                 diff_from_prev: 0.01,
-                gray: blank.clone(),
+                gray: Some(blank.clone()),
             },
             LowResSample {
                 timestamp_secs: 1.0,
                 dhash: 1,
                 fg_score: 122,
                 diff_from_prev: 0.01,
-                gray: blank.clone(),
+                gray: Some(blank),
             },
         ];
         assert_eq!(find_settled_frame_in_window(&samples, 0.0, 2.0), Some(2));
@@ -944,14 +999,14 @@ mod tests {
                 dhash: 0b0001,
                 fg_score: 50,
                 diff_from_prev: 0.01,
-                gray: blank.clone(),
+                gray: Some(blank.clone()),
             },
             LowResSample {
                 timestamp_secs: 2.0,
                 dhash: 0b0011,
                 fg_score: 200,
                 diff_from_prev: 0.01,
-                gray: blank,
+                gray: Some(blank),
             },
         ];
         let mut chosen = BTreeMap::new();

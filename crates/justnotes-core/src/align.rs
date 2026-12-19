@@ -115,6 +115,8 @@ mod tests {
             dhash: 0,
             kind: FrameKind::Diagram,
             ocr_text: "JVM".into(),
+            raw_ocr_text: None,
+            ai_cleaned: false,
             ocr_confidence_note: None,
             aligned_cues: Vec::new(),
             chapter_title: None,

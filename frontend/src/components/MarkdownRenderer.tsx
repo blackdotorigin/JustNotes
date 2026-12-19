@@ -256,6 +256,7 @@ export const MarkdownRenderer: React.FC<Props> = ({
                     src={resolved}
                     alt={alt ?? ""}
                     loading="lazy"
+                    decoding="async"
                     onClick={() => setLightboxSrc(resolved)}
                   />
                 </span>

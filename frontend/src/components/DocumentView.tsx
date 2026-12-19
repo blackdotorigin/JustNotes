@@ -14,23 +14,31 @@ import {
   FileText,
   Image as ImageIcon,
   Link2,
+  Loader2,
   PanelLeftOpen,
   Pencil,
+  Sparkles,
   Trash2,
   Youtube
 } from "lucide-react";
-import { updatePack } from "../api";
-import type { DocSection, PackDetail, PackSummary } from "../types";
+import { cleanPackOcr, updatePack } from "../api";
+import { savePackLocal } from "../lib/localStore";
+import type { CleanOcrStats, DocSection, PackDetail, PackSummary } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { NotionEditor } from "./NotionEditor";
+import { OcrCompareView } from "./OcrCompareView";
 
 type ViewMode = "read" | "edit" | "split";
+type ActiveTab = DocSection | "compare";
 
 interface Props {
   pack: PackDetail;
   allItems: PackSummary[];
+  aiConfigured: boolean;
   sidebarOpen: boolean;
   onOpenSidebar: () => void;
+  onOpenAiSettings: () => void;
+  onPackUpdated: (updated: PackDetail) => void;
   onNavigateNote: (videoId: string) => void;
   onCreateLinkedNote: (title: string) => void;
   onPackMutated: () => void;
@@ -56,15 +64,20 @@ function formatDuration(secs: number): string {
 export const DocumentView: React.FC<Props> = ({
   pack,
   allItems,
+  aiConfigured,
   sidebarOpen,
   onOpenSidebar,
+  onOpenAiSettings,
+  onPackUpdated,
   onNavigateNote,
   onCreateLinkedNote,
   onPackMutated,
   onDelete
 }) => {
-  const [section, setSection] = useState<DocSection>("notes");
+  const [section, setSection] = useState<ActiveTab>("notes");
   const [mode, setMode] = useState<ViewMode>("read");
+  const [cleaning, setCleaning] = useState(false);
+  const [cleanNotice, setCleanNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [drafts, setDrafts] = useState<Record<DocSection, string>>({
     notes: pack.notes_md,
     diagrams: pack.diagrams_md,
@@ -84,6 +97,7 @@ export const DocumentView: React.FC<Props> = ({
     });
     setTitle(pack.metadata.title);
     setSaveState("idle");
+    setCleanNotice(null);
     if (saveTimer.current) {
       window.clearTimeout(saveTimer.current);
       saveTimer.current = null;
@@ -96,11 +110,62 @@ export const DocumentView: React.FC<Props> = ({
     pack.metadata.title
   ]);
 
-  const currentMd = drafts[section];
+  const docSection: DocSection = section === "compare" ? "notes" : section;
+  const currentMd = drafts[docSection];
+
+  const handleCleanWithAi = async () => {
+    if (!aiConfigured) {
+      onOpenAiSettings();
+      return;
+    }
+    setCleaning(true);
+    setCleanNotice(null);
+    try {
+      const { stats, pack: updated }: { stats: CleanOcrStats; pack: PackDetail } =
+        await cleanPackOcr(pack.metadata.video_id);
+      onPackUpdated(updated);
+      if (stats.notes_enhanced) {
+        const modelLabel = stats.model_used ? ` with ${stats.model_used}` : "";
+        const skippedInfo = stats.frames_skipped_unchanged
+          ? ` · ${stats.frames_skipped_unchanged} duplicate frame(s) skipped`
+          : "";
+        setCleanNotice({
+          kind: "ok",
+          text: `Generated clean notes, code & diagrams${modelLabel} in 1 request (${stats.frames_processed} frames${skippedInfo}, ${stats.chars_before} → ${stats.chars_after} chars)`
+        });
+        setSection("notes");
+      } else {
+        const batchInfo = stats.batches_sent ? ` in ${stats.batches_sent} batch${stats.batches_sent === 1 ? "" : "es"}` : "";
+        const skippedInfo = stats.frames_skipped_unchanged
+          ? ` · ${stats.frames_skipped_unchanged} duplicate skipped`
+          : "";
+        const baseSummary = `Cleaned ${stats.frames_cleaned}/${stats.frames_processed} frames${batchInfo}${skippedInfo} (${stats.chars_before} → ${stats.chars_after} chars)`;
+        if (stats.frames_cleaned === 0 && stats.frames_processed > 0) {
+          const errSuffix = stats.last_error ? ` — ${stats.last_error}` : " — Check your AI settings.";
+          setCleanNotice({ kind: "err", text: `${baseSummary}${errSuffix}` });
+        } else {
+          setCleanNotice({ kind: "ok", text: baseSummary });
+          setSection("compare");
+        }
+      }
+    } catch (err) {
+      setCleanNotice({ kind: "err", text: err instanceof Error ? err.message : "AI cleanup failed" });
+    } finally {
+      setCleaning(false);
+    }
+  };
 
   const persistNow = async (nextContent: string, nextTitle: string, targetSection: DocSection) => {
     setSaveState("saving");
     try {
+      const updatedLocal: PackDetail = {
+        ...pack,
+        metadata: { ...pack.metadata, title: nextTitle.trim() || pack.metadata.title },
+        notes_md: targetSection === "notes" ? nextContent : drafts.notes,
+        diagrams_md: targetSection === "diagrams" ? nextContent : drafts.diagrams,
+        code_snippets_md: targetSection === "code" ? nextContent : drafts.code
+      };
+      void savePackLocal(updatedLocal);
       await updatePack(pack.metadata.video_id, {
         section: targetSection,
         content: nextContent,
@@ -122,8 +187,8 @@ export const DocumentView: React.FC<Props> = ({
   };
 
   const handleMdChange = (next: string) => {
-    setDrafts((prev) => ({ ...prev, [section]: next }));
-    scheduleSave(next, title, section);
+    setDrafts((prev) => ({ ...prev, [docSection]: next }));
+    scheduleSave(next, title, docSection);
   };
 
   const handleTitleChange = (nextTitle: string) => {
@@ -134,9 +199,9 @@ export const DocumentView: React.FC<Props> = ({
       setDrafts((prev) => ({ ...prev, notes: updatedMd }));
     }
     scheduleSave(
-      pack.is_custom_note ? updatedMd : drafts[section],
+      pack.is_custom_note ? updatedMd : drafts[docSection],
       nextTitle,
-      pack.is_custom_note ? "notes" : section
+      pack.is_custom_note ? "notes" : docSection
     );
   };
 
@@ -149,8 +214,8 @@ export const DocumentView: React.FC<Props> = ({
       return full;
     });
     if (updated !== currentMd) {
-      setDrafts((prev) => ({ ...prev, [section]: updated }));
-      void persistNow(updated, title, section);
+      setDrafts((prev) => ({ ...prev, [docSection]: updated }));
+      void persistNow(updated, title, docSection);
     }
   };
 
@@ -175,7 +240,9 @@ export const DocumentView: React.FC<Props> = ({
     URL.revokeObjectURL(url);
   };
 
-  const activeSection: DocSection = pack.is_custom_note ? "notes" : section;
+  const activeSection: DocSection = pack.is_custom_note ? "notes" : docSection;
+  const cleanedCount = pack.frames.filter((f) => f.ai_cleaned && f.raw_ocr_text).length;
+  const isAiEnhanced = pack.metadata.status === "ai_enhanced";
 
   return (
     <main className="workspace-main">
@@ -201,6 +268,22 @@ export const DocumentView: React.FC<Props> = ({
         </div>
 
         <div className="topbar-right">
+          {!pack.is_custom_note && (
+            <button
+              type="button"
+              className="ai-clean-btn"
+              onClick={() => void handleCleanWithAi()}
+              disabled={cleaning}
+              title={
+                aiConfigured
+                  ? "Generate clean textbook notes, code & diagrams in one AI request"
+                  : "Connect a personal AI to generate clean notes"
+              }
+            >
+              {cleaning ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+              {cleaning ? "Generating Notes..." : isAiEnhanced ? "Regenerate AI Notes" : "Generate Clean Notes"}
+            </button>
+          )}
           {saveState !== "idle" && (
             <span className={`save-indicator ${saveState}`}>
               {saveState === "saving" && "Saving..."}
@@ -276,7 +359,7 @@ export const DocumentView: React.FC<Props> = ({
                 <span className="meta-pill">
                   <BookOpen size={12} /> Markdown Note
                 </span>
-                {pack.file_path && <span className="doc-path-hint">{pack.file_path}</span>}
+                <span className="meta-pill">Cached locally</span>
               </>
             ) : (
               <>
@@ -304,52 +387,105 @@ export const DocumentView: React.FC<Props> = ({
             )}
           </div>
 
+          {cleanNotice && (
+            <div
+              className="notion-callout note"
+              style={{
+                marginBottom: 16,
+                background: cleanNotice.kind === "err" ? "var(--err-soft)" : undefined,
+                color: cleanNotice.kind === "err" ? "var(--err)" : undefined,
+                borderColor: cleanNotice.kind === "err" ? "var(--err)" : undefined
+              }}
+            >
+              <Sparkles size={15} className="callout-icon" />
+              <div className="notion-callout-body">{cleanNotice.text}</div>
+            </div>
+          )}
+
+          {!pack.is_custom_note && (
+            <div className="ai-action-banner">
+              <div className="ai-banner-text">
+                <Sparkles size={16} className="ai-banner-icon" />
+                <div>
+                  <strong>
+                    {isAiEnhanced
+                      ? "Clean AI Notes Ready"
+                      : "Generate Clean Notes with AI"}
+                  </strong>
+                  <span>
+                    {isAiEnhanced
+                      ? "Notes, code snippets, and visual diagrams were synthesized in one single AI request."
+                      : aiConfigured
+                      ? "Turns raw OCR + transcript into clean textbook notes, working code, and diagrams in one single request."
+                      : "Paste your API key once (model auto-detected) to automatically turn every video into clean textbook notes."}
+                  </span>
+                </div>
+              </div>
+              <div className="ai-banner-actions">
+                {cleanedCount > 0 && section !== "compare" && (
+                  <button
+                    type="button"
+                    className="subtle-btn"
+                    onClick={() => setSection("compare")}
+                  >
+                    Compare Raw vs AI
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="subtle-btn"
+                  onClick={onOpenAiSettings}
+                >
+                  {aiConfigured ? "AI Settings" : "Link Personal AI"}
+                </button>
+                <button
+                  type="button"
+                  className="accent-btn"
+                  onClick={() => void handleCleanWithAi()}
+                  disabled={cleaning}
+                >
+                  {cleaning ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+                  {cleaning
+                    ? "Generating..."
+                    : isAiEnhanced
+                    ? "Regenerate Notes"
+                    : "Generate Clean Notes"}
+                </button>
+              </div>
+            </div>
+          )}
+
           {!pack.is_custom_note && (
             <nav className="notion-tabs" aria-label="Document sections">
               {SECTION_TABS.map((t) => (
                 <button
                   key={t.key}
                   type="button"
-                  className={`notion-tab ${activeSection === t.key ? "active" : ""}`}
+                  className={`notion-tab ${section === t.key ? "active" : ""}`}
                   onClick={() => setSection(t.key)}
                 >
                   {t.icon}
                   {t.label}
                 </button>
               ))}
+              {cleanedCount > 0 && (
+                <button
+                  type="button"
+                  className={`notion-tab ${section === "compare" ? "active" : ""}`}
+                  onClick={() => setSection("compare")}
+                >
+                  <Sparkles size={14} />
+                  Compare ({cleanedCount})
+                </button>
+              )}
             </nav>
           )}
 
-          {mode === "read" && (
-            <MarkdownRenderer
-              markdown={drafts[activeSection]}
-              videoId={pack.metadata.video_id}
-              isCustomNote={pack.is_custom_note}
-              allItems={allItems}
-              onNavigateNote={onNavigateNote}
-              onCreateLinkedNote={onCreateLinkedNote}
-              onToggleCheckbox={handleToggleCheckbox}
-            />
-          )}
-
-          {mode === "edit" && (
-            <NotionEditor
-              value={drafts[activeSection]}
-              onChange={handleMdChange}
-              allItems={allItems}
-              onSaveShortcut={() => void persistNow(drafts[activeSection], title, activeSection)}
-            />
-          )}
-
-          {mode === "split" && (
-            <div className="split-grid">
-              <NotionEditor
-                value={drafts[activeSection]}
-                onChange={handleMdChange}
-                allItems={allItems}
-                onSaveShortcut={() => void persistNow(drafts[activeSection], title, activeSection)}
-              />
-              <div className="split-preview-pane">
+          {section === "compare" && !pack.is_custom_note ? (
+            <OcrCompareView videoId={pack.metadata.video_id} frames={pack.frames} />
+          ) : (
+            <>
+              {mode === "read" && (
                 <MarkdownRenderer
                   markdown={drafts[activeSection]}
                   videoId={pack.metadata.video_id}
@@ -359,8 +495,39 @@ export const DocumentView: React.FC<Props> = ({
                   onCreateLinkedNote={onCreateLinkedNote}
                   onToggleCheckbox={handleToggleCheckbox}
                 />
-              </div>
-            </div>
+              )}
+
+              {mode === "edit" && (
+                <NotionEditor
+                  value={drafts[activeSection]}
+                  onChange={handleMdChange}
+                  allItems={allItems}
+                  onSaveShortcut={() => void persistNow(drafts[activeSection], title, activeSection)}
+                />
+              )}
+
+              {mode === "split" && (
+                <div className="split-grid">
+                  <NotionEditor
+                    value={drafts[activeSection]}
+                    onChange={handleMdChange}
+                    allItems={allItems}
+                    onSaveShortcut={() => void persistNow(drafts[activeSection], title, activeSection)}
+                  />
+                  <div className="split-preview-pane">
+                    <MarkdownRenderer
+                      markdown={drafts[activeSection]}
+                      videoId={pack.metadata.video_id}
+                      isCustomNote={pack.is_custom_note}
+                      allItems={allItems}
+                      onNavigateNote={onNavigateNote}
+                      onCreateLinkedNote={onCreateLinkedNote}
+                      onToggleCheckbox={handleToggleCheckbox}
+                    />
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
           {pack.backlinks && pack.backlinks.length > 0 && (

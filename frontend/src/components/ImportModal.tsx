@@ -1,29 +1,39 @@
 import React, { useState } from "react";
-import { X, Youtube } from "lucide-react";
-import type { CreateJobPayload } from "../types";
+import { UploadCloud, X, Youtube } from "lucide-react";
+import type { CreateJobPayload, UploadCompleteResponse } from "../types";
+import { VideoUploadPanel } from "./VideoUploadPanel";
+
+type ImportTab = "youtube" | "upload";
 
 interface Props {
   onSubmit: (payload: CreateJobPayload) => Promise<void>;
   onClose: () => void;
   submitting: boolean;
+  initialTab?: ImportTab;
 }
 
-export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) => {
+export const ImportModal: React.FC<Props> = ({
+  onSubmit,
+  onClose,
+  submitting,
+  initialTab = "upload"
+}) => {
+  const [tab, setTab] = useState<ImportTab>(initialTab);
   const [input, setInput] = useState("");
-  const [localVideoPath, setLocalVideoPath] = useState("");
+  const [uploadRefUrl, setUploadRefUrl] = useState("");
   const [preferredLang, setPreferredLang] = useState("en");
   const [intervalSecs, setIntervalSecs] = useState(1);
   const [maxFrames, setMaxFrames] = useState(60);
   const [runOcr, setRunOcr] = useState(true);
   const [overwrite, setOverwrite] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim()) return;
+    if (tab !== "youtube" || !input.trim()) return;
     await onSubmit({
       input: input.trim(),
-      local_video_path: localVideoPath.trim() || undefined,
       preferred_lang: preferredLang.trim() || "en",
       baseline_interval_secs: intervalSecs,
       max_frames: maxFrames,
@@ -35,8 +45,24 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
     onClose();
   };
 
+  const handleUploadComplete = async (result: UploadCompleteResponse) => {
+    const trimmedRef = uploadRefUrl.trim();
+    await onSubmit({
+      input: trimmedRef || result.local_video_path,
+      local_video_path: result.local_video_path,
+      preferred_lang: preferredLang.trim() || "en",
+      baseline_interval_secs: intervalSecs,
+      max_frames: maxFrames,
+      allow_video_download: false,
+      strict_lang: preferredLang.trim().toLowerCase() === "en",
+      run_ocr: runOcr,
+      overwrite
+    });
+    onClose();
+  };
+
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={() => !uploadBusy && onClose()}>
       <form
         className="modal-card"
         onSubmit={handleSubmit}
@@ -44,26 +70,75 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
       >
         <div className="modal-head">
           <h3 style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-            <Youtube size={17} /> Import from YouTube
+            {tab === "youtube" ? <Youtube size={17} /> : <UploadCloud size={17} />}
+            {tab === "youtube" ? "Import from YouTube" : "Upload Local Video"}
           </h3>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            aria-label="Close"
+            disabled={uploadBusy}
+          >
             <X size={16} />
           </button>
         </div>
 
+        <div className="modal-tabs" role="tablist" aria-label="Import source">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "upload"}
+            className={`modal-tab ${tab === "upload" ? "active" : ""}`}
+            onClick={() => setTab("upload")}
+          >
+            <UploadCloud size={14} />
+            Upload Video
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "youtube"}
+            className={`modal-tab ${tab === "youtube" ? "active" : ""}`}
+            onClick={() => setTab("youtube")}
+            disabled={uploadBusy}
+          >
+            <Youtube size={14} />
+            YouTube URL
+          </button>
+        </div>
+
         <div className="modal-body">
-          <div className="field">
-            <label htmlFor="yt-url-input">YouTube URL or Video ID</label>
-            <input
-              id="yt-url-input"
-              type="text"
-              placeholder="https://youtu.be/rLyYb7BFgQI"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              required
-              autoFocus
+          {tab === "youtube" ? (
+            <>
+              <div className="field">
+                <label htmlFor="yt-url-input">YouTube URL or Video ID</label>
+                <input
+                  id="yt-url-input"
+                  type="text"
+                  placeholder="https://youtu.be/rLyYb7BFgQI"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  required
+                  autoFocus
+                />
+              </div>
+              <div className="upload-inline-switch">
+                <code>yt-dlp</code> failing or blocked?{" "}
+                <button type="button" className="link-inline-btn" onClick={() => setTab("upload")}>
+                  Upload a local video file instead
+                </button>
+                .
+              </div>
+            </>
+          ) : (
+            <VideoUploadPanel
+              referenceUrl={uploadRefUrl}
+              onReferenceUrlChange={setUploadRefUrl}
+              onUploadComplete={handleUploadComplete}
+              onBusyChange={setUploadBusy}
             />
-          </div>
+          )}
 
           <div className="field">
             <label htmlFor="yt-lang-select">Caption Language</label>
@@ -71,6 +146,7 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
               id="yt-lang-select"
               value={preferredLang}
               onChange={(e) => setPreferredLang(e.target.value)}
+              disabled={uploadBusy}
             >
               <option value="en">English only (en)</option>
               <option value="hinglish">Hinglish (en + hi fallback)</option>
@@ -89,17 +165,6 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
 
           {showAdvanced && (
             <>
-              <div className="field">
-                <label htmlFor="yt-local-path">Local Video Path (optional override)</label>
-                <input
-                  id="yt-local-path"
-                  type="text"
-                  placeholder="Leave blank to download automatically (720p)"
-                  value={localVideoPath}
-                  onChange={(e) => setLocalVideoPath(e.target.value)}
-                />
-              </div>
-
               <div className="field-row">
                 <div className="field">
                   <label htmlFor="yt-interval">Interval (sec)</label>
@@ -110,6 +175,7 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
                     max={60}
                     value={intervalSecs}
                     onChange={(e) => setIntervalSecs(Number(e.target.value))}
+                    disabled={uploadBusy}
                   />
                 </div>
                 <div className="field">
@@ -121,6 +187,7 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
                     max={200}
                     value={maxFrames}
                     onChange={(e) => setMaxFrames(Number(e.target.value))}
+                    disabled={uploadBusy}
                   />
                 </div>
                 <div className="field" style={{ justifyContent: "flex-end" }}>
@@ -130,6 +197,7 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
                         type="checkbox"
                         checked={runOcr}
                         onChange={(e) => setRunOcr(e.target.checked)}
+                        disabled={uploadBusy}
                       />
                       OCR
                     </label>
@@ -138,6 +206,7 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
                         type="checkbox"
                         checked={overwrite}
                         onChange={(e) => setOverwrite(e.target.checked)}
+                        disabled={uploadBusy}
                       />
                       Overwrite
                     </label>
@@ -149,12 +218,14 @@ export const ImportModal: React.FC<Props> = ({ onSubmit, onClose, submitting }) 
         </div>
 
         <div className="modal-foot">
-          <button type="button" className="subtle-btn" onClick={onClose}>
-            Cancel
+          <button type="button" className="subtle-btn" onClick={onClose} disabled={uploadBusy}>
+            {tab === "upload" ? "Close" : "Cancel"}
           </button>
-          <button className="accent-btn" type="submit" disabled={submitting}>
-            {submitting ? "Starting..." : "Import Video"}
-          </button>
+          {tab === "youtube" && (
+            <button className="accent-btn" type="submit" disabled={submitting}>
+              {submitting ? "Starting..." : "Import Video"}
+            </button>
+          )}
         </div>
       </form>
     </div>

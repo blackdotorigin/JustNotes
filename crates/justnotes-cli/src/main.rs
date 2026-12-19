@@ -26,7 +26,7 @@ enum Commands {
         #[arg(long, default_value = "en")]
         lang: String,
         /// Output directory root.
-        #[arg(long, default_value = "YouTube-Learning")]
+        #[arg(long, default_value = "data")]
         output: PathBuf,
         /// Frame sampling interval in seconds (1 = 1 fps streaming pass).
         #[arg(long, default_value_t = 1)]
@@ -72,7 +72,7 @@ enum NoteAction {
         #[arg(long)]
         stdin: bool,
         /// Output directory root containing `notes/`.
-        #[arg(long, default_value = "YouTube-Learning")]
+        #[arg(long, default_value = "data")]
         output: PathBuf,
         /// Overwrite an existing note with the same slug.
         #[arg(long)]
@@ -81,7 +81,7 @@ enum NoteAction {
     /// List standalone Markdown notes in `<output>/notes/`.
     List {
         /// Output directory root containing `notes/`.
-        #[arg(long, default_value = "YouTube-Learning")]
+        #[arg(long, default_value = "data")]
         output: PathBuf,
     },
 }

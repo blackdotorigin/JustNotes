@@ -1,15 +1,15 @@
 # JustNotes
 
-YouTube-to-Visual-Textbook pipeline built in **Rust** (`justnotes-core`, `justnotes-cli`, `justnotes-server`) with a **React + TypeScript** studio UI.
+A modern, local-first study workspace built with **Rust** (`justnotes-core`, `justnotes-server`, `justnotes-cli`) and **React + TypeScript**. Turns uploaded videos (or YouTube links) and Markdown notes into clean textbook notes, runnable code snippets, and visual diagrams.
 
-## Features
+## Architecture
 
-- **Input & Video Caching**: Accepts YouTube URLs, video IDs, or local video files (`ffprobe` + `yt-dlp`), automatically downloading and caching YouTube videos up to 720p when no local video is supplied.
-- **English-First Transcript Ingestion**: Prefers creator English captions over auto-generated English captions, preserves timestamps and provenance, strips rolling WebVTT overlaps, and detects visual cue phrases.
-- **Visual Frame Pipeline**: Fast-seek FFmpeg extraction around chapters, visual cues, and baseline intervals, 64-bit perceptual-hash (`dHash`) deduplication, `tesseract` OCR, and heuristic frame classification (`diagram`, `code`, `table`, `slide`, `whiteboard`).
-- **3 Core Study Artifacts**: Generates `notes.md`, `diagrams.md`, and `code-snippets.md` (alongside `quality-report.md` and `metadata.json`) in an Obsidian-compatible `YouTube-Learning/<VIDEO_ID>/` folder.
-- **Quality Assurance**: Verifies asset resolution, timestamp bounds, transcript provenance, and OCR uncertainties.
-- **Web UI**: Axum HTTP API + React frontend for running jobs, checking tool availability, and browsing study packs with embedded screenshots.
+- **Web App + Future Mobile/Desktop Ready**: Client-side **IndexedDB** caching (`localStore.ts`) hydrates the sidebar and renders notes instantaneously on the user's device — cutting server RAM and bandwidth usage.
+- **Client-Side Video Helpers**: Browser-native `<video>` + `<canvas>` utilities (`clientFrames.ts`) probe metadata and extract/deduplicate WebP keyframes directly on the client device.
+- **Auth & Multi-User Storage**: Postgres (`sqlx`, `DATABASE_URL`) stores users, RBAC roles, sessions, jobs queue (`FOR UPDATE SKIP LOCKED`), notes/packs with `GIN` full-text search, frames metadata, and backlinks.
+- **Single-Request AI Notes**: Connect any OpenAI-compatible API key (auto-detects the best available chat model from `/models`) to transform incremental OCR + transcript into clean `notes.md`, `code-snippets.md`, and `diagrams.md` in **one request**.
+- **Bounded Media Pipeline**: Process-wide `ffmpeg` and `tesseract` semaphores, streaming low-res frame analysis (>95% lower RAM), panic-safe `/tmp` cleanup, and automatic source video removal inside `data/_videos/` and `data/_uploads/`.
+- **Clean Data Directory**: Server assets live under `data/` (override with `JUSTNOTES_DATA_DIR` or `--output-root`) — never exposed as local paths in the UI.
 
 ## Quickstart
 
@@ -17,21 +17,26 @@ YouTube-to-Visual-Textbook pipeline built in **Rust** (`justnotes-core`, `justno
 
 - Rust toolchain (`rustc` / `cargo`) + C linker (`build-essential`)
 - Node.js 20+ (`npm`)
-- `yt-dlp`, `ffmpeg`, `ffprobe`, and `tesseract-ocr`
+- `ffmpeg`, `ffprobe`, and `tesseract-ocr` (`yt-dlp` optional for YouTube URLs)
 
-### CLI
-
-```bash
-cargo run -p justnotes-cli -- check
-cargo run -p justnotes-cli -- run "https://www.youtube.com/watch?v=VIDEO_ID" --video /path/to/video.webm
-```
-
-### API Server + React UI
+### Run the Web App
 
 ```bash
-# Terminal 1: Rust Axum API
-cargo run -p justnotes-server -- --addr 127.0.0.1:8080
+# Terminal 1: Backend API + Auth + Worker Pool
+export DATABASE_URL="postgres://USER:PASSWORD@HOST:5432/DBNAME"
+cargo run --release -p justnotes-server -- --addr 127.0.0.1:8080
 
-# Terminal 2: React Vite dev server
+# Terminal 2: Frontend dev server (or serve frontend/dist directly from justnotes-server)
 cd frontend && npm install && npm run dev
 ```
+
+### Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DATABASE_URL` | *(optional)* | Postgres connection URL for auth, RBAC, job queue, and full-text search |
+| `JUSTNOTES_DATA_DIR` | `data` | Root directory for stored pack assets and temporary uploads |
+| `JUSTNOTES_MAX_CONCURRENT_JOBS` | `2` | Max simultaneous video jobs processed by the worker pool |
+| `JUSTNOTES_FFMPEG_CONCURRENCY` | `4` | Process-wide FFmpeg process cap |
+| `JUSTNOTES_TESSERACT_CONCURRENCY` | `4` | Process-wide Tesseract OS process cap |
+| `JUSTNOTES_KEEP_SOURCE_VIDEOS` | `0` | Set `1` to keep temporary uploaded/downloaded `.mp4` files after processing |

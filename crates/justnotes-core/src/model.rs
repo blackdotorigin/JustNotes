@@ -37,7 +37,7 @@ impl Default for PipelineConfig {
             input: String::new(),
             local_video_path: None,
             preferred_lang: "en".to_string(),
-            output_root: PathBuf::from("YouTube-Learning"),
+            output_root: PathBuf::from("data"),
             baseline_interval_secs: 1,
             scene_threshold: 0.30,
             dedup_hamming_threshold: 6,
@@ -165,6 +165,10 @@ pub struct FrameInfo {
     pub dhash: u64,
     pub kind: FrameKind,
     pub ocr_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_ocr_text: Option<String>,
+    #[serde(default)]
+    pub ai_cleaned: bool,
     pub ocr_confidence_note: Option<String>,
     pub aligned_cues: Vec<TranscriptCue>,
     pub chapter_title: Option<String>,

@@ -1,0 +1,22 @@
+# VCS & secrets
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Build artifacts & dependencies
+target
+frontend/node_modules
+frontend/dist
+frontend/tsconfig.tsbuildinfo
+
+# Local data & media caches
+data
+YouTube-Learning
+output
+*.mp4
+*.webm
+*.mkv
+*.vtt
+.DS_Store

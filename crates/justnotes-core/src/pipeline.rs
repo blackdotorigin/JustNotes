@@ -279,8 +279,33 @@ pub async fn run_pipeline_with_synthesizer(
     write_pack_files(&pack)?;
     let _ = std::fs::remove_dir_all(&work_dir);
 
+    // Delete temporary source video ONLY when owned inside `<output_root>/_videos/` or `_uploads/`.
+    if let Some(ref vpath_str) = pack.metadata.local_video_path {
+        cleanup_managed_source_video(&config.output_root, std::path::Path::new(vpath_str));
+    }
+
     emit(&progress_tx, "done", "Study pack complete", 100);
     Ok(pack)
+}
+
+fn cleanup_managed_source_video(output_root: &std::path::Path, video_path: &std::path::Path) {
+    let Ok(canon_video) = video_path.canonicalize() else {
+        return;
+    };
+    let keep = std::env::var("JUSTNOTES_KEEP_SOURCE_VIDEOS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if keep {
+        return;
+    }
+    for sub in ["_videos", "_uploads"] {
+        if let Ok(canon_dir) = output_root.join(sub).canonicalize() {
+            if canon_video.starts_with(&canon_dir) {
+                let _ = std::fs::remove_file(&canon_video);
+                break;
+            }
+        }
+    }
 }
 
 fn write_pack_files(pack: &StudyPack) -> Result<()> {
