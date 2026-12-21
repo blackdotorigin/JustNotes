@@ -414,11 +414,31 @@ async fn get_upload(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
+    // If marked completed, confirm the assembled video file still exists on disk.
+    // Otherwise return 404 so clients automatically start a fresh upload instead of reusing a dead path.
+    if session.completed {
+        let still_exists = session
+            .local_video_path
+            .as_deref()
+            .and_then(|raw| justnotes_core::input::resolve_managed_video_path(&state.output_root, raw))
+            .is_some_and(|p| p.is_file());
+        if !still_exists {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "Previous uploaded video file is no longer on the server; please re-upload.",
+            );
+        }
+    }
+
     let uploaded_chunks = if session.completed {
         (0..session.total_chunks).collect()
     } else {
         scan_uploaded_chunks(&state, &session).await
     };
+
+    let portable_path = session.local_video_path.as_deref().map(|raw| {
+        justnotes_core::input::to_portable_video_key(raw).unwrap_or_else(|| raw.to_string())
+    });
 
     (
         StatusCode::OK,
@@ -427,7 +447,7 @@ async fn get_upload(
             uploaded_chunks,
             total_chunks: session.total_chunks,
             completed: session.completed,
-            local_video_path: session.local_video_path,
+            local_video_path: portable_path,
         }),
     )
         .into_response()
@@ -507,9 +527,17 @@ async fn complete_upload(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    // Idempotent retry after completion (return portable key `_videos/<filename>`).
+    // Idempotent retry after completion (verify file still exists and return portable key `_videos/<filename>`).
     if session.completed {
         if let Some(ref path) = session.local_video_path {
+            let exists = justnotes_core::input::resolve_managed_video_path(&state.output_root, path)
+                .is_some_and(|p| p.is_file());
+            if !exists {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "Previous uploaded video file is no longer on the server; please re-upload.",
+                );
+            }
             let portable = justnotes_core::input::to_portable_video_key(path)
                 .unwrap_or_else(|| path.clone());
             return (

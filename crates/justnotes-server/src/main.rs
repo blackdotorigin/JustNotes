@@ -1242,6 +1242,27 @@ async fn execute_queued_job(
     let owner_id = payload.owner_id;
     let cfg = payload.into_pipeline_config(&output_root);
 
+    if let Some(ref lvp) = cfg.local_video_path {
+        if !lvp.is_file() {
+            let err_msg = format!(
+                "Uploaded video file missing on this worker ({}). If you uploaded right before a server restart or another worker shares this database, please dismiss this job and re-upload.",
+                lvp.display()
+            );
+            tracing::warn!("Job {id} failed preflight: {err_msg}");
+            if let Some(ref d) = db {
+                let _ = d.fail_job(id, &err_msg).await;
+            }
+            if let Some(ref m) = mem_jobs {
+                if let Some(j) = m.write().await.get_mut(&id) {
+                    j.state = JobState::Failed;
+                    j.error = Some(err_msg);
+                    j.updated_at = Utc::now();
+                }
+            }
+            return;
+        }
+    }
+
     let (tx, mut rx) = mpsc::unbounded_channel::<PipelineProgress>();
     let db_prog = db.clone();
     let mem_prog = mem_jobs.clone();
