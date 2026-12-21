@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 const LOWRES_W: u32 = 320;
 const LOWRES_H: u32 = 180;
 const LOWRES_BYTES: usize = (LOWRES_W * LOWRES_H) as usize;
+const SCENE_DETECTION_INTERVAL_SECS: f64 = 1.0 / 30.0;
 
 static FFMPEG_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
@@ -122,9 +123,9 @@ fn source_priority(src: FrameSource) -> u8 {
     }
 }
 
-/// Runs a single sequential low-res decode (`2 fps`, `320x180` gray) and scene-change detection,
-/// then selects settled + complete peaks and re-extracts only the chosen timestamps at full
-/// `1280px` resolution using the global FFmpeg semaphore.
+/// Runs a single sequential low-res decode (`2 fps`, `320x180` gray) and detects scene changes
+/// at up to 30 fps, then selects settled + complete peaks and re-extracts chosen timestamps at
+/// full `1280px` resolution using the global FFmpeg semaphore.
 pub async fn extract_candidate_frames(
     video_path: &Path,
     duration_secs: f64,
@@ -307,7 +308,8 @@ async fn populate_chosen_grays(
     Ok(())
 }
 
-/// Decodes video once at `2 fps` (`320x180` grayscale) while detecting scene changes.
+/// Decodes video once at `2 fps` (`320x180` grayscale) while detecting scene changes at up to
+/// 30 fps.
 /// Low-res frames are piped directly into memory and written to a spool; only the previous
 /// frame's `GrayImage` is retained while computing samples (>95% less memory for long videos).
 async fn decode_lowres_stream(
@@ -322,10 +324,12 @@ async fn decode_lowres_stream(
             spool_path.display()
         )
     })?;
+    let scene_detection_interval = SCENE_DETECTION_INTERVAL_SECS;
     let filter_complex = format!(
         "[0:v]split=2[lowres_in][scene_in];\
          [lowres_in]fps=2,scale=320:180,format=gray[lowres];\
-         [scene_in]scale=320:-2,select='gt(scene,{scene_threshold:.2})',showinfo[scene]"
+         [scene_in]select='isnan(prev_selected_t)+gte(t-prev_selected_t,{scene_detection_interval:.8})',\
+         scale=320:-2,select='gt(scene,{scene_threshold:.2})',showinfo[scene]"
     );
     let decode_threads = crate::recommended_threads().to_string();
     let mut child = Command::new("ffmpeg")

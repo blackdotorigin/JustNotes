@@ -37,6 +37,14 @@ fn emit(tx: &Option<mpsc::UnboundedSender<PipelineProgress>>, stage: &str, messa
     }
 }
 
+fn should_fetch_remote_data(
+    local_video_provided: bool,
+    yt_dlp_available: bool,
+    video_id: &str,
+) -> bool {
+    !local_video_provided && yt_dlp_available && video_id.len() == 11
+}
+
 struct AbortTaskOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortTaskOnDrop {
@@ -75,7 +83,7 @@ pub async fn run_pipeline_with_synthesizer(
             .map_err(|e| PipelineError::InvalidInput(e.to_string()))?;
 
     let mut warnings = Vec::new();
-    if !tools.yt_dlp {
+    if !tools.yt_dlp && local_video.is_none() {
         warnings.push("`yt-dlp` not found; remote YouTube metadata/captions/video download disabled.".to_string());
     }
     if config.run_ocr && !tools.tesseract {
@@ -156,8 +164,10 @@ pub async fn run_pipeline_with_synthesizer(
     std::fs::create_dir_all(&work_dir).context("Failed to create temp work directory")?;
     let _work_dir_guard = RemoveDirOnDrop(work_dir.clone());
 
-    // Fetch remote metadata and subtitles while the video download runs in the background.
-    let (yt_meta, sub_result) = if tools.yt_dlp && video_id.len() == 11 {
+    // Fetch remote metadata and subtitles only for URL/ID inputs, not uploaded local videos.
+    let fetch_remote_data =
+        should_fetch_remote_data(local_video.is_some(), tools.yt_dlp, &video_id);
+    let (yt_meta, sub_result) = if fetch_remote_data {
         emit(
             &progress_tx,
             "metadata",
@@ -196,9 +206,11 @@ pub async fn run_pipeline_with_synthesizer(
                 vtt_content: None,
                 source: TranscriptSource::Unavailable,
                 language: None,
-                warnings: vec![
-                    "Subtitle retrieval skipped (no remote YouTube ID or yt-dlp).".to_string(),
-                ],
+                warnings: vec![if local_video.is_some() {
+                    "Remote metadata and subtitle retrieval skipped for local video.".to_string()
+                } else {
+                    "Subtitle retrieval skipped (no remote YouTube ID or yt-dlp).".to_string()
+                }],
             },
         )
     };
@@ -422,5 +434,16 @@ fn sanitize_local_id(input: &str) -> String {
         "local-video".to_string()
     } else {
         trimmed.chars().take(48).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_fetch_remote_data;
+
+    #[test]
+    fn remote_lookup_is_skipped_for_local_videos_but_allowed_for_youtube_inputs() {
+        assert!(!should_fetch_remote_data(true, true, "LBqE4YOvhyc"));
+        assert!(should_fetch_remote_data(false, true, "LBqE4YOvhyc"));
     }
 }

@@ -19,7 +19,6 @@ import {
   isCapacitorShell,
   loginAccount,
   registerAccount,
-  setApiBaseUrl,
   setAuthToken
 } from "../api";
 import type { AuthUser, ThemeId } from "../types";
@@ -37,20 +36,63 @@ const THEME_OPTIONS: { id: ThemeId; label: string; color: string }[] = [
   { id: "dark", label: "Night", color: "#151D21" }
 ];
 
+const AUTH_FEATURES = [
+  {
+    label: "Quick notes",
+    icon: PenTool,
+    title: "Make room for your ideas.",
+    description: "A calm place to catch a thought, collect what inspires you, and come back when you need it.",
+    highlights: ["Quick thoughts", "Video notes", "Easy to find"],
+    note: ["Ideas", "take shape", "here."]
+  },
+  {
+    label: "Study notes",
+    icon: List,
+    title: "Turn watching into learning.",
+    description: "Turn lectures into clear notes, key moments, and visual study guides.",
+    highlights: ["Key moments", "Clear summaries", "Study notes"],
+    note: ["Watch", "learn", "deeper."]
+  },
+  {
+    label: "Connected notes",
+    icon: LayoutGrid,
+    title: "Keep everything connected.",
+    description: "Link your ideas and notes, so the useful details stay close.",
+    highlights: ["Connected notes", "Backlinks", "One library"],
+    note: ["Ideas", "belong", "together."]
+  },
+  {
+    label: "Saved ideas",
+    icon: Star,
+    title: "Find it when it matters.",
+    description: "Search your growing library and get back to a thought in a moment.",
+    highlights: ["Fast search", "One workspace", "Always close"],
+    note: ["Find", "your next", "thought."]
+  },
+  {
+    label: "Your library",
+    icon: Folder,
+    title: "A softer place to focus.",
+    description: "Bring your notes, plans, and inspiration into one quiet workspace.",
+    highlights: ["Daily notes", "Simple plans", "Room to think"],
+    note: ["Make", "space to", "think."]
+  }
+] as const;
+
 export const AuthPage: React.FC<AuthPageProps> = ({
   theme,
   onThemeChange,
   onAuthenticated
 }) => {
   const [mode, setMode] = useState<"login" | "register">("login");
-  const [showServerField, setShowServerField] = useState(false);
-  const [serverUrl, setServerUrl] = useState(() => getApiBaseUrl());
+  const [activeFeature, setActiveFeature] = useState(0);
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const feature = AUTH_FEATURES[activeFeature];
 
   const switchMode = (next: "login" | "register") => {
     setMode(next);
@@ -62,12 +104,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     setError(null);
 
     const cleanEmail = email.trim();
-    if (showServerField) {
-      setApiBaseUrl(serverUrl);
-    }
     if (isCapacitorShell() && !getApiBaseUrl()) {
-      setShowServerField(true);
-      setError("Please enter your JustNotes Server URL (e.g. https://justnotes-0a1s.onrender.com).");
+      setError("JustNotes isn't connected to a server on this device.");
       return;
     }
     if (!cleanEmail) {
@@ -126,23 +164,26 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       <main className="vn-auth-stage">
         {/* Left Misty Sage Editorial Note Canvas */}
         <section className="vn-canvas-card" aria-label="About JustNotes">
-          <aside className="vn-mini-rail" aria-hidden="true">
-            <span className="vn-rail-btn active">
-              <PenTool size={15} />
-            </span>
-            <span className="vn-rail-btn">
-              <List size={15} />
-            </span>
-            <span className="vn-rail-btn">
-              <LayoutGrid size={15} />
-            </span>
-            <span className="vn-rail-btn">
-              <Star size={15} />
-            </span>
-            <span className="vn-rail-btn">
-              <Folder size={15} />
-            </span>
-          </aside>
+          <div className="vn-mini-rail" role="tablist" aria-label="Explore JustNotes">
+            {AUTH_FEATURES.map((item, index) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.label}
+                  id={`vn-feature-tab-${index}`}
+                  type="button"
+                  role="tab"
+                  aria-label={item.label}
+                  aria-controls="vn-feature-panel"
+                  aria-selected={activeFeature === index}
+                  className={`vn-rail-btn ${activeFeature === index ? "active" : ""}`}
+                  onClick={() => setActiveFeature(index)}
+                >
+                  <Icon size={15} />
+                </button>
+              );
+            })}
+          </div>
 
           <div className="vn-canvas-body">
             <div className="vn-canvas-top">
@@ -163,7 +204,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
             <div className="vn-hero-headings">
               <h1 className="vn-brand-headline">JUST NOTES</h1>
-              <p className="vn-brand-subline">Make room for your ideas.</p>
+              <p className="vn-brand-subline" key={activeFeature}>
+                {feature.title}
+              </p>
               {/* Hand-drawn teal brush underline */}
               <svg className="vn-brush-line" viewBox="0 0 360 18" fill="none" aria-hidden="true">
                 <path
@@ -183,40 +226,41 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               </svg>
             </div>
 
-            <div className="vn-canvas-lower">
+            <div
+              className="vn-canvas-lower"
+              id="vn-feature-panel"
+              role="tabpanel"
+              aria-labelledby={`vn-feature-tab-${activeFeature}`}
+              key={activeFeature}
+              tabIndex={0}
+            >
               <div className="vn-copy-col">
                 <p className="vn-editorial-copy">
-                  A serene space to think clearly, turn lectures into visual textbooks, and keep
-                  every note privately yours.
+                  {feature.description}
                 </p>
                 <span className="vn-caret" aria-hidden="true" />
 
                 <ul className="vn-checklist">
-                  <li className="done">
-                    <span className="vn-check-box checked">
-                      <Check size={12} strokeWidth={3} />
-                    </span>
-                    <span>Private per-user vault</span>
-                  </li>
-                  <li>
-                    <span className="vn-check-box" />
-                    <span>Visual lecture notes</span>
-                  </li>
-                  <li>
-                    <span className="vn-check-box" />
-                    <span>Instant full-text search</span>
-                  </li>
+                  {feature.highlights.map((highlight, index) => (
+                    <li key={highlight} className={index === 0 ? "done" : ""}>
+                      <span className={`vn-check-box ${index === 0 ? "checked" : ""}`}>
+                        {index === 0 && <Check size={12} strokeWidth={3} />}
+                      </span>
+                      <span>{highlight}</span>
+                    </li>
+                  ))}
                 </ul>
               </div>
 
               {/* Hand-drawn botanical mountain & lake SVG sketch */}
               <div className="vn-sketch-wrap" aria-hidden="true">
                 <span className="vn-sketch-note">
-                  Ideas
-                  <br />
-                  take shape
-                  <br />
-                  here.
+                  {feature.note.map((line) => (
+                    <React.Fragment key={line}>
+                      {line}
+                      <br />
+                    </React.Fragment>
+                  ))}
                 </span>
                 <svg viewBox="0 0 260 165" fill="none" className="vn-sketch-svg">
                   {/* Sun */}
@@ -345,23 +389,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           )}
 
           <form className="vn-auth-form" onSubmit={(e) => void handleSubmit(e)}>
-            {showServerField && (
-              <div className="vn-field-card">
-                <label htmlFor="vn-server-url">Server URL</label>
-                <input
-                  id="vn-server-url"
-                  type="text"
-                  inputMode="url"
-                  placeholder="https://your-justnotes-server.com"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  value={serverUrl}
-                  onChange={(e) => setServerUrl(e.target.value)}
-                  disabled={loading}
-                />
-              </div>
-            )}
-
             {mode === "register" && (
               <div className="vn-field-card">
                 <label htmlFor="vn-name">Full name</label>
@@ -441,20 +468,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             >
               {mode === "login" ? "Create an account" : "Sign in"}
             </button>
-            {!showServerField && (
-              <>
-                {" · "}
-                <button type="button" onClick={() => setShowServerField(true)}>
-                  Server URL
-                </button>
-              </>
-            )}
-          </p>
-
-          <p className="vn-meta-foot">
-            {mode === "register"
-              ? "First account automatically becomes workspace Admin."
-              : "Private Neon Postgres vault · RBAC protected"}
           </p>
         </section>
       </main>

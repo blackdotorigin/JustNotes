@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays,
   Check,
@@ -118,6 +118,7 @@ export const CalendarView: React.FC<Props> = ({
   const [preview, setPreview] = useState(false);
   const [saveMessage, setSaveMessage] = useState("Loading your calendar…");
   const daysRef = useRef(days);
+  const markdownEditorRef = useRef<HTMLTextAreaElement>(null);
   const saveVersionsRef = useRef(new Map<string, number>());
   const savedVersionsRef = useRef(new Map<string, number>());
   const saveTimersRef = useRef(new Map<string, number>());
@@ -264,6 +265,23 @@ export const CalendarView: React.FC<Props> = ({
   const todayKey = localDateKey(new Date());
   const entry = days[selectedDate] ?? EMPTY_DAY;
   const completedTasks = entry.tasks.filter((task) => task.done).length;
+
+  useLayoutEffect(() => {
+    const resizeEditor = () => {
+      const editor = markdownEditorRef.current;
+      if (!editor) return;
+      if (window.matchMedia("(max-width: 700px)").matches) {
+        editor.style.height = "auto";
+        editor.style.height = `${editor.scrollHeight}px`;
+      } else {
+        editor.style.height = "";
+      }
+    };
+
+    resizeEditor();
+    window.addEventListener("resize", resizeEditor);
+    return () => window.removeEventListener("resize", resizeEditor);
+  }, [entry.markdown, preview]);
 
   const calendarCells = useMemo(() => {
     const start = new Date(monthStart);
@@ -615,6 +633,7 @@ export const CalendarView: React.FC<Props> = ({
                 )
                 : (
                   <textarea
+                    ref={markdownEditorRef}
                     className="calendar-markdown-editor"
                     value={entry.markdown}
                     onChange={(event) =>

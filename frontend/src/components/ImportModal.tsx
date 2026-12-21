@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { UploadCloud, X, Youtube } from "lucide-react";
+import { ChevronDown, UploadCloud, X, Youtube } from "lucide-react";
 import type { CreateJobPayload, UploadCompleteResponse } from "../types";
 import { VideoUploadPanel } from "./VideoUploadPanel";
 
@@ -20,7 +20,6 @@ export const ImportModal: React.FC<Props> = ({
 }) => {
   const [tab, setTab] = useState<ImportTab>(initialTab);
   const [input, setInput] = useState("");
-  const [uploadRefUrl, setUploadRefUrl] = useState("");
   const [preferredLang, setPreferredLang] = useState("en");
   const [intervalSecs, setIntervalSecs] = useState(1);
   const [maxFrames, setMaxFrames] = useState(60);
@@ -46,9 +45,8 @@ export const ImportModal: React.FC<Props> = ({
   };
 
   const handleUploadComplete = async (result: UploadCompleteResponse) => {
-    const trimmedRef = uploadRefUrl.trim();
     await onSubmit({
-      input: trimmedRef || result.local_video_path,
+      input: result.local_video_path,
       local_video_path: result.local_video_path,
       preferred_lang: preferredLang.trim() || "en",
       baseline_interval_secs: intervalSecs,
@@ -133,38 +131,40 @@ export const ImportModal: React.FC<Props> = ({
             </>
           ) : (
             <VideoUploadPanel
-              referenceUrl={uploadRefUrl}
-              onReferenceUrlChange={setUploadRefUrl}
               onUploadComplete={handleUploadComplete}
               onBusyChange={setUploadBusy}
             />
           )}
 
-          <div className="field">
-            <label htmlFor="yt-lang-select">Caption Language</label>
-            <select
-              id="yt-lang-select"
-              value={preferredLang}
-              onChange={(e) => setPreferredLang(e.target.value)}
-              disabled={uploadBusy}
-            >
-              <option value="en">English only (en)</option>
-              <option value="hinglish">Hinglish (en + hi fallback)</option>
-              <option value="hi">Hindi (hi)</option>
-            </select>
-          </div>
+          {tab === "youtube" && (
+            <div className="field">
+              <label htmlFor="yt-lang-select">Caption language</label>
+              <select
+                id="yt-lang-select"
+                value={preferredLang}
+                onChange={(e) => setPreferredLang(e.target.value)}
+                disabled={uploadBusy}
+              >
+                <option value="en">English only</option>
+                <option value="hinglish">Hinglish</option>
+                <option value="hi">Hindi</option>
+              </select>
+            </div>
+          )}
 
           <button
             type="button"
-            className="job-open-btn"
-            style={{ marginBottom: showAdvanced ? 12 : 0 }}
+            className="import-advanced-toggle"
+            aria-expanded={showAdvanced}
+            aria-controls="import-advanced-options"
             onClick={() => setShowAdvanced((v) => !v)}
           >
-            {showAdvanced ? "Hide advanced options" : "Show advanced options"}
+            <span>{showAdvanced ? "Hide options" : "Advanced options"}</span>
+            <ChevronDown size={15} className={showAdvanced ? "is-open" : ""} />
           </button>
 
           {showAdvanced && (
-            <>
+            <div className="import-advanced-options" id="import-advanced-options">
               <div className="field-row">
                 <div className="field">
                   <label htmlFor="yt-interval">Interval (sec)</label>
@@ -213,7 +213,7 @@ export const ImportModal: React.FC<Props> = ({
                   </div>
                 </div>
               </div>
-            </>
+            </div>
           )}
         </div>
 

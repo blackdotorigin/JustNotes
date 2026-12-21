@@ -36,7 +36,9 @@ cd frontend && npm install && npm run dev
 | --- | --- | --- |
 | `DATABASE_URL` | *(optional)* | Postgres connection URL for auth, RBAC, job queue, and full-text search |
 | `JUSTNOTES_DATA_DIR` | `data` | Root directory for stored pack assets and temporary uploads |
-| `JUSTNOTES_MAX_CONCURRENT_JOBS` | `2` | Max simultaneous video jobs processed by the worker pool |
-| `JUSTNOTES_FFMPEG_CONCURRENCY` | `4` | Process-wide FFmpeg process cap |
-| `JUSTNOTES_TESSERACT_CONCURRENCY` | `4` | Process-wide Tesseract OS process cap |
+| `JUSTNOTES_MAX_CONCURRENT_JOBS` | `1` in Docker; 75% of logical cores if unset | Max simultaneous video jobs processed by the worker pool |
+| `JUSTNOTES_FFMPEG_CONCURRENCY` | 75% of logical cores (minimum 1) | Process-wide FFmpeg process cap |
+| `JUSTNOTES_TESSERACT_CONCURRENCY` | 75% of logical cores (minimum 1) | Process-wide Tesseract OS process cap |
 | `JUSTNOTES_KEEP_SOURCE_VIDEOS` | `0` | Set `1` to keep temporary uploaded/downloaded `.mp4` files after processing |
+
+These are configured concurrency/thread limits, not live CPU-utilization measurements. Docker and the sample `.env` intentionally cap video jobs at one to protect low-RAM deployments; set `JUSTNOTES_MAX_CONCURRENT_JOBS` to a higher value to process multiple videos concurrently. Frame extraction and classification also run bounded parallel work within an individual video.

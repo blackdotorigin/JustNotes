@@ -40,7 +40,7 @@ export const MODEL_TIERS: ModelTierSpec[] = [
     downloadSizeGb: 0.75,
     activeRamGb: 1.3,
     minRamGb: 3,
-    summary: "Ultra-light hybrid model built for 3 GB phones and instant cold starts.",
+    summary: "Fast and lightweight for everyday notes.",
     highlights: ["Safe on 3 GB RAM", "Fastest CPU speed", "Basic cleanup & bullets"]
   },
   {
@@ -57,7 +57,7 @@ export const MODEL_TIERS: ModelTierSpec[] = [
     downloadSizeGb: 1.28,
     activeRamGb: 1.9,
     minRamGb: 4,
-    summary: "Best accuracy-to-RAM balance for clean code, JSON, and study notes.",
+    summary: "A balanced pick for study notes and clean drafts.",
     highlights: ["Best for 4 GB RAM", "Non-thinking fast mode", "Strong code & Markdown"]
   },
   {
@@ -74,7 +74,7 @@ export const MODEL_TIERS: ModelTierSpec[] = [
     downloadSizeGb: 2.4,
     activeRamGb: 4.2,
     minRamGb: 6,
-    summary: "Maximum on-device accuracy for textbook notes, code stitching, and Mermaid.",
+    summary: "The most capable option for complex notes and code.",
     highlights: ["6 GB+ phones only", "Locked on 3–4 GB RAM", "Highest note quality"]
   }
 ];

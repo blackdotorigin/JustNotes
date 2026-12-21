@@ -8,8 +8,6 @@ import {
   Info,
   Loader2,
   Lock,
-  ShieldCheck,
-  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Trash2,
@@ -23,11 +21,9 @@ import {
   downloadLocalModel,
   getLocalEngineStatus,
   getLocalModelsState,
-  getLocalStorageInfo,
   subscribeDownloadProgress,
   type LocalEngineStatus,
   type LocalModelFileInfo,
-  type LocalStorageInfo,
   type ModelDownloadProgress
 } from "../lib/localAi";
 import {
@@ -37,8 +33,6 @@ import {
   getRecommendedTierId,
   isModelTierLocked,
   MODEL_TIERS,
-  OCR_ENGINE_SPEC,
-  OS_OVERHEAD_GB,
   readPreferLocalAi,
   readSavedModelTier,
   resolveSafeModelTier,
@@ -54,8 +48,6 @@ interface Props {
   compact?: boolean;
 }
 
-const PREVIEW_RAM_OPTIONS = [3, 4, 6, 8];
-
 export const ModelSelectorCard: React.FC<Props> = ({
   selectedTier: controlledTier,
   onSelectTier,
@@ -68,15 +60,12 @@ export const ModelSelectorCard: React.FC<Props> = ({
     isLowRamDevice: false,
     source: "estimated"
   });
-  const [previewRamGb, setPreviewRamGb] = useState<number | null>(null);
-  const [showPreviewControls, setShowPreviewControls] = useState(false);
   const [internalTier, setInternalTier] = useState<ModelTierId>(() => readSavedModelTier() ?? "medium");
   const [preferLocal, setPreferLocal] = useState<boolean>(() => readPreferLocalAi());
   const [shakingTier, setShakingTier] = useState<ModelTierId | null>(null);
   const [notice, setNotice] = useState<{ kind: "err" | "ok" | "info"; text: string } | null>(null);
 
   const [engineStatus, setEngineStatus] = useState<LocalEngineStatus | null>(null);
-  const [storageInfo, setStorageInfo] = useState<LocalStorageInfo | null>(null);
   const [localFiles, setLocalFiles] = useState<Record<string, LocalModelFileInfo>>({});
   const [downloadingTier, setDownloadingTier] = useState<ModelTierId | null>(null);
   const [progress, setProgress] = useState<ModelDownloadProgress | null>(null);
@@ -84,13 +73,11 @@ export const ModelSelectorCard: React.FC<Props> = ({
   const shakeTimerRef = useRef<number | null>(null);
 
   const refreshLocalState = useCallback(async () => {
-    const [status, storage, modelsState] = await Promise.all([
+    const [status, modelsState] = await Promise.all([
       getLocalEngineStatus(),
-      getLocalStorageInfo(),
       getLocalModelsState()
     ]);
     setEngineStatus(status);
-    setStorageInfo(storage);
     setLocalFiles(modelsState.files);
     if (modelsState.downloading && modelsState.activeTierId) {
       setDownloadingTier(modelsState.activeTierId);
@@ -170,16 +157,14 @@ export const ModelSelectorCard: React.FC<Props> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const effectiveRamGb = previewRamGb ?? deviceInfo.tierGb;
-  const effectiveLowRam = previewRamGb !== null ? previewRamGb <= 3 : deviceInfo.isLowRamDevice;
+  const effectiveRamGb = deviceInfo.tierGb;
+  const effectiveLowRam = deviceInfo.isLowRamDevice;
   const recommendedId = getRecommendedTierId(effectiveRamGb, effectiveLowRam);
 
   const activeTierId = useMemo(
     () => resolveSafeModelTier(controlledTier ?? internalTier, effectiveRamGb, effectiveLowRam),
     [controlledTier, internalTier, effectiveRamGb, effectiveLowRam]
   );
-
-  const activeSpec = getModelTierById(activeTierId);
 
   // If RAM preview drops below the active tier's requirement, snap to highest safe tier
   useEffect(() => {
@@ -188,25 +173,10 @@ export const ModelSelectorCard: React.FC<Props> = ({
     if (isModelTierLocked(spec, effectiveRamGb, effectiveLowRam)) {
       const safe = resolveSafeModelTier(current, effectiveRamGb, effectiveLowRam);
       setInternalTier(safe);
-      if (previewRamGb === null) {
-        saveModelTier(safe);
-      }
+      saveModelTier(safe);
       onSelectTier?.(safe);
     }
-  }, [effectiveRamGb, effectiveLowRam, controlledTier, internalTier, previewRamGb, onSelectTier]);
-
-  const osPct = Math.min(100, (OS_OVERHEAD_GB / effectiveRamGb) * 100);
-  const modelPct = Math.min(100 - osPct, (activeSpec.activeRamGb / effectiveRamGb) * 100);
-  const freeGb = Math.max(0, effectiveRamGb - OS_OVERHEAD_GB - activeSpec.activeRamGb);
-
-  const sourceLabel =
-    previewRamGb !== null
-      ? "Preview"
-      : deviceInfo.source === "android-native"
-      ? "Detected"
-      : deviceInfo.source === "browser"
-      ? "Browser est."
-      : "Estimated";
+  }, [effectiveRamGb, effectiveLowRam, controlledTier, internalTier, onSelectTier]);
 
   const triggerShake = (tier: ModelTierSpec, reason: string) => {
     setShakingTier(tier.id);
@@ -228,9 +198,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
     }
     setNotice(null);
     setInternalTier(tier.id);
-    if (previewRamGb === null) {
-      saveModelTier(tier.id);
-    }
+    saveModelTier(tier.id);
     onSelectTier?.(tier.id);
   };
 
@@ -269,7 +237,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
         return next;
       });
       setInternalTier(tier.id);
-      if (previewRamGb === null) saveModelTier(tier.id);
+      saveModelTier(tier.id);
       onSelectTier?.(tier.id);
       setNotice({
         kind: "ok",
@@ -321,109 +289,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
             <Smartphone size={13} />
             <span>On-Device AI Model</span>
           </div>
-          <h4 className="model-selector-heading">Choose accuracy for your phone</h4>
-        </div>
-
-        <div className="model-ram-pill-group">
-          <span
-            className={`model-ram-pill ${effectiveRamGb <= 3 ? "is-low" : effectiveRamGb >= 6 ? "is-high" : ""}`}
-            title={
-              deviceInfo.availMb !== null && previewRamGb === null
-                ? `${deviceInfo.rawTotalGb.toFixed(2)} GB total · ${Math.round(deviceInfo.availMb)} MB free now`
-                : `${sourceLabel} device memory`
-            }
-          >
-            <ShieldCheck size={13} />
-            <span>{effectiveRamGb} GB RAM</span>
-            <small>{sourceLabel}</small>
-          </span>
-          <button
-            type="button"
-            className={`model-preview-toggle ${showPreviewControls ? "is-open" : ""}`}
-            onClick={() => setShowPreviewControls((prev) => !prev)}
-            title="Preview RAM lockout for other phones"
-            aria-label="Preview RAM lockout for other phones"
-          >
-            <SlidersHorizontal size={13} />
-          </button>
-        </div>
-      </div>
-
-      {storageInfo && (
-        <div className="model-storage-line">
-          <span>
-            <HardDrive size={12} /> App storage: <strong>{formatBytes(storageInfo.freeBytes)}</strong> free
-          </span>
-          <span className="model-storage-path" title={storageInfo.modelsDir}>
-            {engineStatus?.recommendedThreads && engineStatus?.cpuCores
-              ? `${engineStatus.recommendedThreads}/${engineStatus.cpuCores} threads (75%)`
-              : "Dynamic sandbox (justnotes/models)"}
-          </span>
-        </div>
-      )}
-
-      {engineStatus && !engineStatus.inferenceAvailable && (
-        <div className="model-engine-banner">
-          <Info size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-          <span>{engineStatus.reason}</span>
-        </div>
-      )}
-
-      {showPreviewControls && (
-        <div className="model-preview-bar">
-          <span className="model-preview-label">Test RAM lockout:</span>
-          <div className="model-preview-pills">
-            <button
-              type="button"
-              className={`model-preview-chip ${previewRamGb === null ? "is-active" : ""}`}
-              onClick={() => {
-                setPreviewRamGb(null);
-                setNotice(null);
-              }}
-            >
-              Auto ({deviceInfo.tierGb}G)
-            </button>
-            {PREVIEW_RAM_OPTIONS.map((gb) => (
-              <button
-                key={gb}
-                type="button"
-                className={`model-preview-chip ${previewRamGb === gb ? "is-active" : ""}`}
-                onClick={() => {
-                  setPreviewRamGb(gb);
-                  setNotice(null);
-                }}
-              >
-                {gb} GB
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="ram-meter" aria-label={`Estimated RAM usage for ${activeSpec.label} model`}>
-        <div className="ram-meter-top">
-          <span>Estimated active memory</span>
-          <strong>
-            {(OS_OVERHEAD_GB + activeSpec.activeRamGb).toFixed(1)} / {effectiveRamGb} GB
-            <span className="ram-meter-free"> · {freeGb.toFixed(1)} GB headroom</span>
-          </strong>
-        </div>
-        <div className="ram-meter-track">
-          <div
-            className="ram-meter-seg is-os"
-            style={{ width: `${osPct}%` }}
-            title={`OS + UI (~${OS_OVERHEAD_GB.toFixed(1)} GB)`}
-          />
-          <div
-            className={`ram-meter-seg is-model is-tier-${activeSpec.id}`}
-            style={{ width: `${modelPct}%` }}
-            title={`${activeSpec.modelName} (~${activeSpec.activeRamGb.toFixed(1)} GB)`}
-          />
-        </div>
-        <div className="ram-meter-legend">
-          <span><i className="legend-dot is-os" /> OS & UI</span>
-          <span><i className={`legend-dot is-model is-tier-${activeSpec.id}`} /> {activeSpec.modelName}</span>
-          <span><i className="legend-dot is-free" /> Free buffer</span>
+          <h4 className="model-selector-heading">Choose your model quality</h4>
         </div>
       </div>
 
@@ -432,7 +298,6 @@ export const ModelSelectorCard: React.FC<Props> = ({
           const locked = isModelTierLocked(tier, effectiveRamGb, effectiveLowRam);
           const selected = activeTierId === tier.id;
           const recommended = recommendedId === tier.id;
-          const lockReason = getLockReason(tier, effectiveRamGb, effectiveLowRam);
           const isShaking = shakingTier === tier.id;
 
           const fileInfo = localFiles[tier.fileName];
@@ -491,13 +356,6 @@ export const ModelSelectorCard: React.FC<Props> = ({
                       </span>
                     )}
                   </div>
-                  <div className="model-tier-meta">
-                    <span>{tier.modelName}</span>
-                    <span>·</span>
-                    <span>{tier.paramsLabel}</span>
-                    <span>·</span>
-                    <span>{tier.quantization}</span>
-                  </div>
                 </div>
 
                 <span className={`model-tier-radio ${selected ? "is-checked" : ""}`}>
@@ -511,12 +369,8 @@ export const ModelSelectorCard: React.FC<Props> = ({
                 <div className="model-tier-specs">
                   <span>
                     <HardDrive size={11} />{" "}
-                    {isDownloaded ? formatBytes(fileInfo.bytes) : `${tier.downloadSizeGb} GB`}
+                    {isDownloaded ? formatBytes(fileInfo.bytes) : `${tier.downloadSizeGb} GB download`}
                   </span>
-                  <span>
-                    <Cpu size={11} /> ~{tier.activeRamGb} GB RAM
-                  </span>
-                  <span>Min {tier.minRamGb} GB</span>
                 </div>
 
                 {!locked && (
@@ -579,10 +433,10 @@ export const ModelSelectorCard: React.FC<Props> = ({
                 </div>
               )}
 
-              {locked && lockReason && (
+              {locked && (
                 <div className="model-tier-lock-msg">
-                  <AlertTriangle size={12} />
-                  <span>{lockReason}</span>
+                  <Lock size={12} />
+                  <span>Requires a {tier.minRamGb} GB device</span>
                 </div>
               )}
             </div>
@@ -596,10 +450,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
           checked={preferLocal}
           onChange={(e) => handleTogglePreferLocal(e.target.checked)}
         />
-        <span>
-          <strong>Use on-device model by default</strong> when pressing “Clean notes with AI”
-          (falls back to Cloud API if not downloaded or unavailable)
-        </span>
+        <span>Use this model for AI note cleanup</span>
       </label>
 
       {notice && (
@@ -618,10 +469,6 @@ export const ModelSelectorCard: React.FC<Props> = ({
         </div>
       )}
 
-      <div className="model-ocr-footnote">
-        <strong>OCR:</strong> {OCR_ENGINE_SPEC.name} ({OCR_ENGINE_SPEC.ramLabel}, {OCR_ENGINE_SPEC.languages})
-        <span> — {OCR_ENGINE_SPEC.note}</span>
-      </div>
     </div>
   );
 };

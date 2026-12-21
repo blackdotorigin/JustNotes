@@ -329,7 +329,7 @@ export const DocumentView: React.FC<Props> = ({
   const isAiEnhanced = pack.metadata.status === "ai_enhanced";
 
   return (
-    <main className="workspace-main">
+    <main className="workspace-main document-main">
       <header className="doc-topbar">
         <div className="topbar-left">
           {!sidebarOpen && (

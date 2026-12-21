@@ -24,8 +24,6 @@ import {
 import type { SavedUploadSession, UploadCompleteResponse } from "../types";
 
 interface Props {
-  referenceUrl: string;
-  onReferenceUrlChange: (value: string) => void;
   onUploadComplete: (result: UploadCompleteResponse) => Promise<void>;
   onBusyChange: (busy: boolean) => void;
 }
@@ -33,8 +31,6 @@ interface Props {
 const ACCEPTED_VIDEO_EXT = /\.(mp4|webm|mkv|mov|m4v|avi)$/i;
 
 export const VideoUploadPanel: React.FC<Props> = ({
-  referenceUrl,
-  onReferenceUrlChange,
   onUploadComplete,
   onBusyChange
 }) => {
@@ -224,12 +220,6 @@ export const VideoUploadPanel: React.FC<Props> = ({
 
   return (
     <div className="upload-panel">
-      <div className="upload-backup-hint">
-        Use this when <code>yt-dlp</code> is blocked or rate-limited. Files upload in{" "}
-        <strong>4 MB chunks</strong> and save progress after every chunk so a dropped connection
-        resumes instead of restarting.
-      </div>
-
       <input
         ref={fileInputRef}
         type="file"
@@ -267,8 +257,7 @@ export const VideoUploadPanel: React.FC<Props> = ({
           }}
         >
           <UploadCloud size={28} />
-          <div className="upload-dropzone-title">Drop a lecture video here, or click to browse</div>
-          <div className="upload-dropzone-sub">MP4, WebM, MKV, MOV, M4V, AVI · Resumable 4 MB chunks</div>
+          <div className="upload-dropzone-title">Drop a video here or browse</div>
         </div>
       ) : (
         <div className="upload-file-card">
@@ -280,7 +269,7 @@ export const VideoUploadPanel: React.FC<Props> = ({
                   {file.name}
                 </div>
                 <div className="upload-file-sub">
-                  {formatBytes(file.size)} · {totalChunks} chunks (4 MB each)
+                  {formatBytes(file.size)}
                 </div>
               </div>
             </div>
@@ -382,17 +371,6 @@ export const VideoUploadPanel: React.FC<Props> = ({
         </div>
       )}
 
-      <div className="field" style={{ marginTop: 14, marginBottom: 10 }}>
-        <label htmlFor="upload-yt-ref">Optional YouTube URL (for title, chapters &amp; captions)</label>
-        <input
-          id="upload-yt-ref"
-          type="text"
-          placeholder="https://youtu.be/VIDEO_ID (leave blank for purely local video)"
-          value={referenceUrl}
-          onChange={(e) => onReferenceUrlChange(e.target.value)}
-          disabled={isActive}
-        />
-      </div>
     </div>
   );
 };

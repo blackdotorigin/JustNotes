@@ -123,7 +123,11 @@ public class LocalAiPlugin extends Plugin {
         res.put(
             "reason",
             ready
-                ? "Offline inference runtime ready (" + recommendedThreads + "/" + cpuCores + " CPU threads)."
+                ? "Offline inference ready (up to "
+                    + recommendedThreads
+                    + " inference threads; hardware reports "
+                    + cpuCores
+                    + " logical cores)."
                 : "Model download & storage work offline. Native llama.cpp JNI runtime is not bundled in this APK build yet — Connect a Cloud API or local Ollama/llama-server to run cleanup."
         );
         call.resolve(res);

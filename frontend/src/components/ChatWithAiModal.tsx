@@ -216,11 +216,11 @@ export const ChatWithAiModal: React.FC<Props> = ({
     : localReady
     ? `${tierSpec.modelName} ready${
         engineStatus?.recommendedThreads && engineStatus?.cpuCores
-          ? ` · ${engineStatus.recommendedThreads}/${engineStatus.cpuCores} threads (75%)`
+          ? ` · ${engineStatus.recommendedThreads}/${engineStatus.cpuCores} inference threads configured`
           : ""
       }`
     : !engineStatus?.inferenceAvailable
-    ? "Native llama.cpp engine unavailable on this device"
+    ? "Local model not ready"
     : `${tierSpec.modelName} not downloaded yet`;
 
   return (

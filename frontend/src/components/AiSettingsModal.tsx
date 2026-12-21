@@ -377,9 +377,7 @@ export const AiSettingsModal: React.FC<Props> = ({
 
         {activeTab === "device" ? (
           <div className="modal-foot" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <span className="model-foot-summary">
-              Selected: <strong>{selectedTierSpec.label}</strong> ({selectedTierSpec.modelName} · {selectedTierSpec.quantization})
-            </span>
+            <span className="model-foot-summary">{selectedTierSpec.label} quality selected</span>
             <button type="button" className="accent-btn" onClick={onClose}>
               Done
             </button>

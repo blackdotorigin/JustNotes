@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowUpRight,
   AlertCircle,
   CalendarDays,
   FileText,
@@ -129,6 +130,7 @@ export const App: React.FC = () => {
     window.matchMedia("(min-width: 701px)").matches
   );
   const [activeView, setActiveView] = useState<"workspace" | "calendar">("workspace");
+  const [homeFilter, setHomeFilter] = useState<"all" | "notes" | "study">("all");
   const [search, setSearch] = useState("");
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(() => new Set());
@@ -413,6 +415,11 @@ export const App: React.FC = () => {
     ...filtered.filter((item) => item.is_custom_note),
     ...filtered.filter((item) => !item.is_custom_note),
   ];
+  const homeItems = workspaceItems.filter((item) => {
+    if (homeFilter === "notes") return item.is_custom_note;
+    if (homeFilter === "study") return !item.is_custom_note;
+    return true;
+  });
   const runningJobs = jobs.filter((job) => job.state === "running");
   const recentJobAlerts = jobs
     .filter(
@@ -542,6 +549,18 @@ export const App: React.FC = () => {
         </div>
 
         <div className="sidebar-actions">
+          <button
+            type="button"
+            className={`sidebar-action-btn ${activeView === "workspace" && !selectedPack ? "active" : ""}`}
+            onClick={() => {
+              setActiveView("workspace");
+              setSelectedPack(null);
+              closeMobileSidebar();
+            }}
+          >
+            <FileText size={15} />
+            My Notes
+          </button>
           <button
             type="button"
             className="sidebar-action-btn primary"
@@ -847,23 +866,24 @@ export const App: React.FC = () => {
           onDelete={(id) => void handleDelete(id)}
         />
       ) : (
-        <main className="workspace-main">
-          <header className="doc-topbar">
-            <div className="topbar-left">
-              {!sidebarOpen && (
-                <button
-                  type="button"
-                  className="icon-btn"
-                  onClick={() => setSidebarOpen(true)}
-                  title="Open sidebar"
-                >
-                  <PanelLeftOpen size={17} />
-                </button>
-              )}
-              <span className="breadcrumbs">
-                <span className="breadcrumb-group">Workspace</span>
-              </span>
+        <main className="workspace-main home-main">
+          <header className="home-topbar">
+            <button
+              type="button"
+              className="icon-btn home-menu-btn"
+              onClick={() => setSidebarOpen((open) => !open)}
+              title={sidebarOpen ? "Collapse navigation" : "Open navigation"}
+              aria-label={sidebarOpen ? "Collapse navigation" : "Open navigation"}
+            >
+              {sidebarOpen ? <PanelLeftClose size={19} /> : <PanelLeftOpen size={19} />}
+            </button>
+            <div className="home-brand">
+              <span className="brand-mark">J</span>
+              <span>JustNotes</span>
             </div>
+            <span className="home-avatar" aria-label={`Signed in as ${user.display_name}`}>
+              {userInitials}
+            </span>
           </header>
 
           {error && (
@@ -875,52 +895,180 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div className="doc-scroll">
-            <div className="empty-workspace">
-              <div
-                className="brand-mark"
-                style={{ width: 42, height: 42, fontSize: "1.1rem", margin: "0 auto" }}
-              >
-                J
+          <div className="home-scroll">
+            <section className="home-heading home-hero">
+              <div className="home-hero-copy">
+                <span className="home-eyebrow">A LITTLE MORE ROOM TO THINK</span>
+                <h1>A home for what <em>matters.</em></h1>
+                <p>
+                  Catch a thought, collect what inspires you, and find it all again when you need it.
+                </p>
+                <div className="home-hero-actions">
+                  <button
+                    type="button"
+                    className="home-create-btn"
+                    onClick={() => void handleCreateNote()}
+                  >
+                    <Plus size={17} /> Write a note
+                  </button>
+                  <button
+                    type="button"
+                    className="home-secondary-btn"
+                    onClick={() => {
+                      setImportTab("youtube");
+                      setImportOpen(true);
+                    }}
+                  >
+                    <Youtube size={15} /> Turn a video into notes
+                  </button>
+                </div>
               </div>
-              <h2>Make room for your ideas</h2>
-              <p>
-                Create a note, drop a <code>.md</code> file, or import a lecture to build clean
-                notes, code snippets, and visual diagrams.
-              </p>
-              <div className="empty-actions">
-                <button type="button" className="accent-btn" onClick={() => void handleCreateNote()}>
-                  <Plus size={15} /> Create a note
-                </button>
-                <button
-                  type="button"
-                  className="subtle-btn"
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <Upload size={15} /> Import .md file
-                </button>
-                <button
-                  type="button"
-                  className="subtle-btn"
-                  onClick={() => {
-                    setImportTab("youtube");
-                    setImportOpen(true);
-                  }}
-                >
-                  <Youtube size={15} /> Import YouTube
-                </button>
-                <button
-                  type="button"
-                  className="subtle-btn"
-                  onClick={() => {
-                    setImportTab("upload");
-                    setImportOpen(true);
-                  }}
-                >
-                  <UploadCloud size={15} /> Upload video
-                </button>
+              <div className="home-hero-art" aria-hidden="true">
+                <span className="home-art-sun" />
+                <span className="home-art-orbit home-art-orbit-one" />
+                <span className="home-art-orbit home-art-orbit-two" />
+                <div className="home-art-note home-art-note-back">
+                  <Sparkles size={17} className="home-art-note-mark" />
+                  <span className="home-art-line wide" />
+                  <span className="home-art-line" />
+                  <span className="home-art-line short" />
+                </div>
+                <div className="home-art-note home-art-note-front">
+                  <span className="home-art-note-label">A thought to keep</span>
+                  <strong>Good ideas grow when you give them space.</strong>
+                  <span className="home-art-note-rule" />
+                  <span className="home-art-note-caption">CAPTURE · CONNECT · COME BACK</span>
+                </div>
+                <Sparkles size={22} className="home-art-spark home-art-spark-one" />
+                <Sparkles size={15} className="home-art-spark home-art-spark-two" />
               </div>
-            </div>
+            </section>
+
+            <section className="home-library" aria-label="Your note library">
+              <div className="home-library-heading">
+                <div>
+                  <span className="home-section-kicker">THE GOOD STUFF</span>
+                  <h2>Your library</h2>
+                </div>
+                <span className="home-library-count">
+                  {homeItems.length} {homeItems.length === 1 ? "item" : "items"}
+                </span>
+              </div>
+
+              <div className="home-tools">
+                <label className="home-search">
+                  <Search size={17} />
+                  <input
+                    type="search"
+                    placeholder="Search your notes"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    aria-label="Search your notes"
+                  />
+                </label>
+                <div className="home-filters" role="tablist" aria-label="Filter notes">
+                  {([
+                    ["all", `All ${workspaceItems.length}`],
+                    ["notes", "Notes"],
+                    ["study", "Study packs"]
+                  ] as const).map(([filter, label]) => (
+                    <button
+                      key={filter}
+                      type="button"
+                      role="tab"
+                      aria-selected={homeFilter === filter}
+                      className={`home-filter ${homeFilter === filter ? "active" : ""}`}
+                      onClick={() => setHomeFilter(filter)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {homeItems.length === 0 ? (
+                <div className="home-empty">
+                  <div className="home-empty-icon"><FileText size={23} /></div>
+                  <h2>{workspaceItems.length ? "No notes found" : "Make room for your ideas"}</h2>
+                  <p>
+                    {workspaceItems.length
+                      ? "Try another search or choose a different filter."
+                      : "Create a note, import a Markdown file, or turn a lecture into a study pack."}
+                  </p>
+                  {workspaceItems.length ? (
+                    <button
+                      type="button"
+                      className="home-create-btn"
+                      onClick={() => {
+                        setSearch("");
+                        setHomeFilter("all");
+                      }}
+                    >
+                      Clear filters
+                    </button>
+                  ) : (
+                    <div className="home-empty-actions">
+                      <button
+                        type="button"
+                        className="home-create-btn"
+                        onClick={() => void handleCreateNote()}
+                      >
+                        <Plus size={17} /> Create a note
+                      </button>
+                      <button
+                        type="button"
+                        className="home-secondary-btn"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <Upload size={15} /> Import Markdown
+                      </button>
+                      <button
+                        type="button"
+                        className="home-secondary-btn"
+                        onClick={() => {
+                          setImportTab("youtube");
+                          setImportOpen(true);
+                        }}
+                      >
+                        <Youtube size={15} /> Import a video
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="home-note-grid">
+                  {homeItems.map((item) => (
+                    <button
+                      key={item.video_id}
+                      type="button"
+                      className={`home-note-card ${item.is_custom_note ? "personal" : "study"}`}
+                      onClick={() => void handleSelectPack(item.video_id)}
+                    >
+                      <span className="home-note-card-top">
+                        <span className="home-note-type">
+                          {item.is_custom_note ? <FileText size={14} /> : <Youtube size={14} />}
+                          {item.is_custom_note ? "PERSONAL NOTE" : "STUDY PACK"}
+                        </span>
+                        <span className="home-note-open" aria-hidden="true">
+                          <ArrowUpRight size={16} />
+                        </span>
+                      </span>
+                      <strong>{item.title}</strong>
+                      <span className="home-note-description">
+                        {item.is_custom_note
+                          ? "A little space for your thoughts and ideas."
+                          : item.channel || "Video notes, key moments and ideas."}
+                      </span>
+                      <span className="home-note-footer">
+                        {item.is_custom_note
+                          ? "Markdown note"
+                          : `${item.frame_count} key moments · ${Math.max(1, Math.round(item.duration_secs / 60))} min`}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
           </div>
         </main>
       )}
