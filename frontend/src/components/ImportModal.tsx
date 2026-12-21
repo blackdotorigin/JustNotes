@@ -121,13 +121,6 @@ export const ImportModal: React.FC<Props> = ({
                   autoFocus
                 />
               </div>
-              <div className="upload-inline-switch">
-                <code>yt-dlp</code> failing or blocked?{" "}
-                <button type="button" className="link-inline-btn" onClick={() => setTab("upload")}>
-                  Upload a local video file instead
-                </button>
-                .
-              </div>
             </>
           ) : (
             <VideoUploadPanel

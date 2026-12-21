@@ -1,24 +1,34 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  BatteryCharging,
   CheckSquare,
+  Clock,
   Code2,
   FileText,
   Heading1,
   Heading2,
   Heading3,
   Info,
+  ImagePlus,
   Link2,
   List,
   ListOrdered,
+  Mic,
   Minus,
+  Paperclip,
   Quote,
+  Square,
   Table2,
+  Volume2,
   Youtube
 } from "lucide-react";
 import type { PackSummary } from "../types";
+import { extractLocalDocumentMarkdown } from "../lib/localFileExtract";
+import { saveLocalFile } from "../lib/localMediaStore";
 import { CodeBlockModal, TableBuilderModal } from "./BlockModals";
 
 interface Props {
+  noteId: string;
   value: string;
   onChange: (next: string) => void;
   allItems?: PackSummary[];
@@ -33,6 +43,7 @@ interface SlashCommand {
   insert?: string;
   modal?: "table" | "code";
   triggerLink?: boolean;
+  attachment?: "photo" | "file" | "audio";
 }
 
 const SLASH_COMMANDS: SlashCommand[] = [
@@ -100,6 +111,20 @@ const SLASH_COMMANDS: SlashCommand[] = [
     modal: "code"
   },
   {
+    id: "photo",
+    label: "Photo",
+    description: "Add an image to this note",
+    icon: <ImagePlus size={15} />,
+    attachment: "photo"
+  },
+  {
+    id: "file",
+    label: "Import file",
+    description: "Extract a PDF, CSV, or Excel file into this note",
+    icon: <Paperclip size={15} />,
+    attachment: "file"
+  },
+  {
     id: "callout",
     label: "Callout",
     description: "Highlighted Notion note box",
@@ -119,22 +144,94 @@ const SLASH_COMMANDS: SlashCommand[] = [
     description: "Horizontal line",
     icon: <Minus size={15} />,
     insert: "\n---\n\n"
+  },
+  {
+    id: "clock1",
+    label: "Clock 1 (OnePlus Stacked)",
+    description: "Medium OnePlus-style stacked clock (HH / MM)",
+    icon: <Clock size={15} />,
+    insert: "{{widget:clock1}}\n"
+  },
+  {
+    id: "clock2",
+    label: "Clock 2 (OnePlus Wide)",
+    description: "Medium OnePlus-style wide clock (HH:MM)",
+    icon: <Clock size={15} />,
+    insert: "{{widget:clock2}}\n"
+  },
+  {
+    id: "battery",
+    label: "EV Battery",
+    description: "Medium EV-style battery pack gauge",
+    icon: <BatteryCharging size={15} />,
+    insert: "{{widget:battery}}\n"
+  },
+  {
+    id: "audio",
+    label: "Audio file",
+    description: "Attach audio stored locally on this device",
+    icon: <Volume2 size={15} />,
+    attachment: "audio"
   }
 ];
 
+const MAX_LOCAL_FILE_BYTES = 50 * 1024 * 1024;
+
 export const NotionEditor: React.FC<Props> = ({
+  noteId,
   value,
   onChange,
   allItems = [],
   onSaveShortcut
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const audioInputRef = useRef<HTMLInputElement>(null);
+  const voiceRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [slashStartIdx, setSlashStartIdx] = useState<number>(0);
   const [linkQuery, setLinkQuery] = useState<string | null>(null);
   const [linkStartIdx, setLinkStartIdx] = useState<number>(0);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [activeModal, setActiveModal] = useState<"table" | "code" | null>(null);
+  const [attachmentBusy, setAttachmentBusy] = useState(false);
+  const [attachmentError, setAttachmentError] = useState("");
+  const [attachmentNotice, setAttachmentNotice] = useState("");
+  const [voiceRecording, setVoiceRecording] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      const recorder = voiceRecorderRef.current;
+      if (recorder) {
+        recorder.onstop = null;
+        recorder.ondataavailable = null;
+        if (recorder.state !== "inactive") recorder.stop();
+      }
+      recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const prevScrollY = window.scrollY;
+    const scrollParent = textarea.closest(".doc-scroll, .notion-shell, main") as HTMLElement | null;
+    const prevParentTop = scrollParent?.scrollTop ?? 0;
+
+    textarea.style.height = "auto";
+    const nextHeight = `${textarea.scrollHeight}px`;
+    textarea.style.height = nextHeight;
+
+    if (scrollParent && scrollParent.scrollTop !== prevParentTop) {
+      scrollParent.scrollTop = prevParentTop;
+    }
+    if (window.scrollY !== prevScrollY) {
+      window.scrollTo({ top: prevScrollY, behavior: "instant" });
+    }
+  }, [value]);
 
   const filteredCommands = useMemo(() => {
     if (slashQuery === null) return [];
@@ -171,7 +268,7 @@ export const NotionEditor: React.FC<Props> = ({
     onChange(next);
     const nextCaret = start + snippet.length;
     requestAnimationFrame(() => {
-      el.focus();
+      el.focus({ preventScroll: true });
       el.setSelectionRange(nextCaret, nextCaret);
     });
   };
@@ -199,15 +296,229 @@ export const NotionEditor: React.FC<Props> = ({
       setActiveModal(cmd.modal);
       return;
     }
+    if (cmd.attachment) {
+      if (replaceStart !== undefined && textareaRef.current) {
+        const cleaned = value.slice(0, replaceStart) + value.slice(textareaRef.current.selectionEnd);
+        onChange(cleaned);
+      }
+      const input =
+        cmd.attachment === "photo"
+          ? photoInputRef.current
+          : cmd.attachment === "audio"
+            ? audioInputRef.current
+            : fileInputRef.current;
+      input?.click();
+      return;
+    }
     if (cmd.insert) {
       insertAtCursor(cmd.insert, replaceStart);
     }
   };
 
-  const applyWikiLink = (title: string) => {
+  const insertAttachment = (markdown: string) => {
+    const textarea = textareaRef.current;
+    if (!textarea) {
+      onChange(`${value}${value.trim() ? "\n\n" : ""}${markdown}\n`);
+      return;
+    }
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const before = value.slice(0, start);
+    const after = value.slice(end);
+    const prefix = before && !before.endsWith("\n\n") ? "\n\n" : "";
+    const suffix = after && !after.startsWith("\n") ? "\n\n" : "\n";
+    insertAtCursor(`${prefix}${markdown}${suffix}`);
+  };
+
+  const handleAttachmentFiles = async (
+    files: File[],
+    kind: "photo" | "file" | "voice" | "audio"
+  ) => {
+    if (files.length === 0) return;
+    setAttachmentBusy(true);
+    setAttachmentError("");
+    setAttachmentNotice("");
+    const warnings: string[] = [];
+
+    try {
+      for (const file of files) {
+        const isLocalAudioKind = kind === "voice" || kind === "audio";
+        if (file.size === 0 || file.size > MAX_LOCAL_FILE_BYTES) {
+          throw new Error(`${file.name} must be a non-empty file under 50 MB.`);
+        }
+        const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
+        const isImage =
+          ["png", "jpg", "jpeg", "gif", "webp"].includes(extension) ||
+          file.type.toLowerCase().startsWith("image/");
+        const isDocument = ["pdf", "csv", "xls", "xlsx"].includes(extension);
+        const isAudio =
+          ["m4a", "mp4", "mp3", "wav", "ogg", "oga", "webm", "aac", "flac", "opus"].includes(extension) ||
+          file.type.toLowerCase().startsWith("audio/");
+        if (
+          (kind === "photo" && !isImage) ||
+          (kind === "file" && !isDocument) ||
+          (isLocalAudioKind && !isAudio)
+        ) {
+          throw new Error(
+            kind === "photo"
+              ? "Choose a PNG, JPG, GIF, or WebP image."
+              : kind === "file"
+                ? "Choose a PDF, CSV, XLS, or XLSX file."
+                : "Choose a supported audio file (MP3, M4A, WAV, OGG, WebM, AAC, FLAC)."
+          );
+        }
+
+        setAttachmentNotice(`Saving ${file.name} on this device...`);
+        const label = file.name
+          .replace(/[\r\n]/g, " ")
+          .replace(/[\\[\]]/g, "\\$&");
+
+        if (isLocalAudioKind) {
+          const saved = await saveLocalFile(noteId, file, "audio");
+          const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
+          const target = `justnotes-local-audio:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
+          insertAttachment(`![Voice note: ${label}](${target})`);
+          continue;
+        }
+
+        if (kind === "photo") {
+          const saved = await saveLocalFile(noteId, file, "image");
+          const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
+          const target = `justnotes-local-file:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
+          insertAttachment(`![${label}](${target})`);
+          continue;
+        }
+
+        // Document (CSV, XLSX, XLS, PDF): save original locally + extract CSV/XLSX preview client-side.
+        const saved = await saveLocalFile(noteId, file, "file");
+        const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
+        const target = `justnotes-local-file:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
+        const extracted = await extractLocalDocumentMarkdown(file, extension);
+        const body = extracted.markdown.trim();
+        const block =
+          extension === "pdf"
+            ? `### ${label}\n\n![PDF: ${label}](${target})`
+            : `### ${label}\n\n${body || "_No readable text was found in this file._"}`;
+        insertAttachment(block);
+        if (extracted.warning) warnings.push(`${file.name}: ${extracted.warning}`);
+      }
+      setAttachmentNotice(
+        warnings.length
+          ? warnings.join(" ")
+          : "Saved on this device (path only stored in note)."
+      );
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : "Could not add attachment.");
+      setAttachmentNotice("");
+    } finally {
+      setAttachmentBusy(false);
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setAttachmentError("Voice recording is not supported by this browser.");
+      return;
+    }
+
+    setAttachmentError("");
+    setAttachmentNotice("Requesting microphone access...");
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordingStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const preferredTypes = [
+        "audio/webm;codecs=opus",
+        "audio/mp4",
+        "audio/ogg;codecs=opus",
+        "audio/webm"
+      ];
+      const mimeType = preferredTypes.find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      voiceRecorderRef.current = recorder;
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) audioChunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => {
+        setAttachmentError("Voice recording stopped unexpectedly.");
+        setAttachmentNotice("");
+        setVoiceRecording(false);
+        stream?.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+        voiceRecorderRef.current = null;
+      };
+      recorder.onstop = () => {
+        const recordedBlob = new Blob(audioChunksRef.current, {
+          type: recorder.mimeType || "audio/webm"
+        });
+        audioChunksRef.current = [];
+        stream?.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+        voiceRecorderRef.current = null;
+        setVoiceRecording(false);
+        if (recordedBlob.size === 0) {
+          setAttachmentError("No audio was captured. Please try recording again.");
+          setAttachmentNotice("");
+          return;
+        }
+
+        const recordedType = (recordedBlob.type || recorder.mimeType).toLowerCase();
+        const extension = recordedType.includes("mp4")
+          ? "m4a"
+          : recordedType.includes("ogg")
+            ? "ogg"
+            : recordedType.includes("aac")
+              ? "aac"
+              : "webm";
+        const file = new File([recordedBlob], `voice-note-${Date.now()}.${extension}`, {
+          type: recordedBlob.type || recorder.mimeType
+        });
+        void handleAttachmentFiles([file], "voice");
+      };
+      recorder.start();
+      setVoiceRecording(true);
+      setAttachmentNotice("Recording... Select Stop when finished.");
+    } catch (error) {
+      stream?.getTracks().forEach((track) => track.stop());
+      recordingStreamRef.current = null;
+      voiceRecorderRef.current = null;
+      setVoiceRecording(false);
+      setAttachmentError(
+        error instanceof Error
+          ? `Microphone access failed: ${error.message}`
+          : "Microphone access failed."
+      );
+      setAttachmentNotice("");
+    }
+  };
+
+  const toggleVoiceRecording = () => {
+    const recorder = voiceRecorderRef.current;
+    if (recorder?.state === "recording") {
+      setAttachmentNotice("Saving voice note...");
+      recorder.stop();
+      return;
+    }
+    if (!attachmentBusy) void startVoiceRecording();
+  };
+
+  const handleFileInputChange = (
+    event: React.ChangeEvent<HTMLInputElement>,
+    kind: "photo" | "file" | "audio"
+  ) => {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    void handleAttachmentFiles(files, kind);
+  };
+
+  const applyWikiLink = (title: string, linkedVideoId?: string) => {
     const start = linkQuery !== null ? linkStartIdx : undefined;
     setLinkQuery(null);
-    insertAtCursor(`[[${title}]]`, start);
+    insertAtCursor(
+      linkedVideoId ? `[[${linkedVideoId}|${title}]]` : `[[${title}]]`,
+      start
+    );
   };
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -260,7 +571,8 @@ export const NotionEditor: React.FC<Props> = ({
       }
       if (e.key === "Enter") {
         e.preventDefault();
-        applyWikiLink(filteredLinks[selectedIdx].title);
+        const item = filteredLinks[selectedIdx];
+        applyWikiLink(item.title, item.video_id);
         return;
       }
       if (e.key === "Escape") {
@@ -308,8 +620,10 @@ export const NotionEditor: React.FC<Props> = ({
     { label: "Link", icon: <Link2 size={14} />, cmd: SLASH_COMMANDS[6] },
     { label: "Table", icon: <Table2 size={14} />, cmd: SLASH_COMMANDS[7] },
     { label: "Code", icon: <Code2 size={14} />, cmd: SLASH_COMMANDS[8] },
-    { label: "Callout", icon: <Info size={14} />, cmd: SLASH_COMMANDS[9] },
-    { label: "Line", icon: <Minus size={14} />, cmd: SLASH_COMMANDS[11] }
+    { label: "Photo", icon: <ImagePlus size={14} />, cmd: SLASH_COMMANDS[9] },
+    { label: "File", icon: <Paperclip size={14} />, cmd: SLASH_COMMANDS[10] },
+    { label: "Callout", icon: <Info size={14} />, cmd: SLASH_COMMANDS[11] },
+    { label: "Line", icon: <Minus size={14} />, cmd: SLASH_COMMANDS[13] }
   ];
 
   return (
@@ -317,10 +631,11 @@ export const NotionEditor: React.FC<Props> = ({
       <div className="editor-toolbar">
         {toolbarButtons.map((b, i) => (
           <React.Fragment key={b.cmd.id}>
-            {(i === 3 || i === 5 || i === 8) && <span className="tb-divider" />}
+            {(i === 3 || i === 5 || i === 8 || i === 10) && <span className="tb-divider" />}
             <button
               type="button"
               className="tb-btn"
+              disabled={attachmentBusy && Boolean(b.cmd.attachment)}
               onClick={() => {
                 setSlashQuery(null);
                 setLinkQuery(null);
@@ -332,6 +647,14 @@ export const NotionEditor: React.FC<Props> = ({
                   setSelectedIdx(0);
                 } else if (b.cmd.modal) {
                   setActiveModal(b.cmd.modal);
+                } else if (b.cmd.attachment) {
+                  const input =
+                    b.cmd.attachment === "photo"
+                      ? photoInputRef.current
+                      : b.cmd.attachment === "audio"
+                        ? audioInputRef.current
+                        : fileInputRef.current;
+                  input?.click();
                 } else if (b.cmd.insert) {
                   insertAtCursor(b.cmd.insert);
                 }
@@ -343,6 +666,16 @@ export const NotionEditor: React.FC<Props> = ({
             </button>
           </React.Fragment>
         ))}
+        <button
+          type="button"
+          className={`tb-btn ${voiceRecording ? "recording" : ""}`}
+          disabled={attachmentBusy && !voiceRecording}
+          onClick={toggleVoiceRecording}
+          title={voiceRecording ? "Stop and save voice note" : "Record a voice note"}
+        >
+          {voiceRecording ? <Square size={14} /> : <Mic size={14} />}
+          <span>{voiceRecording ? "Stop" : "Voice"}</span>
+        </button>
       </div>
 
       {linkQuery !== null && (
@@ -369,7 +702,7 @@ export const NotionEditor: React.FC<Props> = ({
                 type="button"
                 className={`slash-item ${idx === selectedIdx ? "selected" : ""}`}
                 onMouseEnter={() => setSelectedIdx(idx)}
-                onClick={() => applyWikiLink(item.title)}
+                onClick={() => applyWikiLink(item.title, item.video_id)}
               >
                 <span className="slash-icon">
                   {item.is_custom_note ? <FileText size={14} /> : <Youtube size={14} />}
@@ -414,6 +747,29 @@ export const NotionEditor: React.FC<Props> = ({
         placeholder="Type '/' for blocks or '[[' to link another note..."
         spellCheck={false}
       />
+      <input
+        ref={photoInputRef}
+        type="file"
+        accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp"
+        hidden
+        onChange={(event) => handleFileInputChange(event, "photo")}
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".pdf,.csv,.xls,.xlsx,application/pdf,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        multiple
+        hidden
+        onChange={(event) => handleFileInputChange(event, "file")}
+      />
+      <input
+        ref={audioInputRef}
+        type="file"
+        accept=".mp3,.m4a,.mp4,.wav,.ogg,.oga,.webm,.aac,.flac,.opus,audio/*"
+        multiple
+        hidden
+        onChange={(event) => handleFileInputChange(event, "audio")}
+      />
 
       <div className="editor-hint">
         <span>
@@ -422,6 +778,15 @@ export const NotionEditor: React.FC<Props> = ({
         <span>
           <code>Ctrl+S</code> save
         </span>
+      </div>
+      <div
+        className={`editor-attachment-status ${attachmentError ? "error" : ""}`}
+        role={attachmentError ? "alert" : "status"}
+        aria-live="polite"
+      >
+        {attachmentBusy
+          ? attachmentNotice
+          : attachmentError || attachmentNotice || "\u00A0"}
       </div>
 
       {activeModal === "table" && (

@@ -203,6 +203,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             </div>
 
             <div className="vn-hero-headings">
+              <img className="vn-app-logo" src="/justnotes-mark.svg" alt="" />
               <h1 className="vn-brand-headline">JUST NOTES</h1>
               <p className="vn-brand-subline" key={activeFeature}>
                 {feature.title}

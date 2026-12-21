@@ -30,6 +30,21 @@ for (const pluginFile of ["DeviceRamPlugin.java", "LocalAiPlugin.java", "LlamaBr
   console.log(`Copied ${pluginFile} ->`, dstPlugin);
 }
 
+// 1a. Install the JustNotes launcher icons into the generated Android project.
+const iconResources = [
+  ["drawable", "ic_justnotes_foreground.xml"],
+  ["mipmap-anydpi-v21", "ic_launcher.xml"],
+  ["mipmap-anydpi-v26", "ic_launcher.xml"],
+  ["values", "justnotes_icons.xml"]
+];
+for (const [resourceDir, resourceFile] of iconResources) {
+  const srcResource = path.join(frontendRoot, "android-native", "res", resourceDir, resourceFile);
+  const dstDir = path.join(androidRoot, "app", "src", "main", "res", resourceDir);
+  fs.mkdirSync(dstDir, { recursive: true });
+  fs.copyFileSync(srcResource, path.join(dstDir, resourceFile));
+}
+console.log("Installed JustNotes Android launcher icons.");
+
 // 1b. Copy C++ JNI llama.cpp bridge files (compiled automatically when llama.cpp source is present)
 const appCppDir = path.join(androidRoot, "app", "src", "main", "cpp");
 fs.mkdirSync(appCppDir, { recursive: true });
@@ -103,6 +118,29 @@ if (fs.existsSync(manifestPath)) {
       '    <uses-permission android:name="android.permission.INTERNET" />\n</manifest>'
     );
     changed = true;
+  }
+
+  if (!manifest.includes("android.permission.RECORD_AUDIO")) {
+    manifest = manifest.replace(
+      "</manifest>",
+      '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n</manifest>'
+    );
+    changed = true;
+  }
+
+  for (const [attribute, value] of [
+    ["android:icon", "@mipmap/ic_launcher"],
+    ["android:roundIcon", "@mipmap/ic_launcher_round"]
+  ]) {
+    const attributePattern = new RegExp(`(${attribute}=")[^"]*(")`);
+    const updatedManifest = attributePattern.test(manifest)
+      ? manifest.replace(attributePattern, `$1${value}$2`)
+      : manifest.replace(
+          /<application\b([^>]*)>/,
+          `<application$1 ${attribute}="${value}">`
+        );
+    if (updatedManifest !== manifest) changed = true;
+    manifest = updatedManifest;
   }
 
   if (changed) {

@@ -135,6 +135,14 @@ export interface PackDetail {
   backlinks: BacklinkItem[];
 }
 
+export interface NoteAttachmentResponse {
+  filename: string;
+  original_filename: string;
+  content_type: string;
+  extracted_markdown: string;
+  extraction_warning: string | null;
+}
+
 export interface CreateJobPayload {
   input: string;
   local_video_path?: string;

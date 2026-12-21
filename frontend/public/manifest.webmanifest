@@ -1,0 +1,17 @@
+{
+  "name": "JustNotes",
+  "short_name": "JustNotes",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#e9eee7",
+  "theme_color": "#183c32",
+  "icons": [
+    {
+      "src": "/justnotes-mark.svg",
+      "type": "image/svg+xml",
+      "sizes": "any",
+      "purpose": "any maskable"
+    }
+  ]
+}

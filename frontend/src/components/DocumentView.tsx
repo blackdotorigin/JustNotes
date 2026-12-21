@@ -5,18 +5,15 @@ import {
   Check,
   Clock,
   Code2,
-  Columns2,
   Copy,
   Download,
   ExternalLink,
-  Eye,
   FileCode2,
   FileText,
   Image as ImageIcon,
   Link2,
   Loader2,
   PanelLeftOpen,
-  Pencil,
   Sparkles,
   Trash2,
   Youtube
@@ -32,11 +29,11 @@ import {
   readSavedModelTier
 } from "../lib/modelTiers";
 import type { CleanOcrStats, DocSection, PackDetail, PackSummary } from "../types";
+import { BlockCanvasEditor } from "./BlockCanvasEditor";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { NotionEditor } from "./NotionEditor";
 import { OcrCompareView } from "./OcrCompareView";
 
-type ViewMode = "read" | "edit" | "split";
 type ActiveTab = DocSection | "compare";
 
 interface Props {
@@ -98,7 +95,6 @@ export const DocumentView: React.FC<Props> = ({
   onDelete
 }) => {
   const [section, setSection] = useState<ActiveTab>("notes");
-  const [mode, setMode] = useState<ViewMode>("read");
   const [cleaning, setCleaning] = useState(false);
   const [cleanNotice, setCleanNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [drafts, setDrafts] = useState<Record<DocSection, string>>({
@@ -109,6 +105,7 @@ export const DocumentView: React.FC<Props> = ({
   const [title, setTitle] = useState(pack.metadata.title);
   const [saveState, setSaveState] = useState<"idle" | "dirty" | "saving" | "saved">("idle");
   const [copiedMd, setCopiedMd] = useState(false);
+  const [sourceMode, setSourceMode] = useState(false);
   const [localAiReady, setLocalAiReady] = useState(false);
   const saveTimer = useRef<number | null>(null);
 
@@ -142,6 +139,7 @@ export const DocumentView: React.FC<Props> = ({
     setTitle(pack.metadata.title);
     setSaveState("idle");
     setCleanNotice(null);
+    setSourceMode(false);
     if (saveTimer.current) {
       window.clearTimeout(saveTimer.current);
       saveTimer.current = null;
@@ -365,31 +363,18 @@ export const DocumentView: React.FC<Props> = ({
           )}
 
           <div className="doc-toolbar-group">
-            <div className="segmented" role="tablist" aria-label="Editor mode">
-              <button
-                type="button"
-                className={`seg-btn ${mode === "read" ? "active" : ""}`}
-                onClick={() => setMode("read")}
-              >
-                <Eye size={13} /> Read
-              </button>
-              <button
-                type="button"
-                className={`seg-btn ${mode === "edit" ? "active" : ""}`}
-                onClick={() => setMode("edit")}
-              >
-                <Pencil size={13} /> Edit
-              </button>
-              <button
-                type="button"
-                className={`seg-btn ${mode === "split" ? "active" : ""}`}
-                onClick={() => setMode("split")}
-              >
-                <Columns2 size={13} /> Split
-              </button>
-            </div>
-
             <div className="doc-toolbar-actions" aria-label="Note actions">
+              <button
+                type="button"
+                className={`source-toggle-btn ${sourceMode ? "active" : ""}`}
+                onClick={() => setSourceMode((prev) => !prev)}
+                title={sourceMode ? "Back to block canvas" : "Edit raw Markdown source"}
+                aria-pressed={sourceMode}
+              >
+                <Code2 size={14} />
+                <span>{sourceMode ? "Blocks" : "Source"}</span>
+              </button>
+
               <button
                 type="button"
                 className="icon-btn"
@@ -425,7 +410,7 @@ export const DocumentView: React.FC<Props> = ({
       </header>
 
       <div className="doc-scroll">
-        <div className={`doc-container ${mode === "split" ? "split-mode" : ""}`}>
+        <div className={`doc-container ${sourceMode ? "wide" : "fluid"}`}>
           {pack.is_custom_note ? (
             <input
               className="doc-title-input"
@@ -568,51 +553,50 @@ export const DocumentView: React.FC<Props> = ({
 
           {section === "compare" && !pack.is_custom_note ? (
             <OcrCompareView videoId={pack.metadata.video_id} frames={pack.frames} />
-          ) : (
-            <>
-              {mode === "read" && (
-                <MarkdownRenderer
-                  markdown={renderedMarkdown}
-                  videoId={pack.metadata.video_id}
-                  isCustomNote={pack.is_custom_note}
-                  allItems={allItems}
-                  onNavigateNote={onNavigateNote}
-                  onCreateLinkedNote={onCreateLinkedNote}
-                  onToggleCheckbox={handleToggleCheckbox}
-                />
-              )}
-
-              {mode === "edit" && (
+          ) : sourceMode ? (
+            <div className="split-grid" aria-label="Raw Markdown source and preview">
+              <section className="editor-pane" aria-label="Note source editor">
+                <div className="editor-pane-label">Source</div>
                 <NotionEditor
+                  noteId={pack.metadata.video_id}
                   value={drafts[activeSection]}
                   onChange={handleMdChange}
                   allItems={allItems}
                   onSaveShortcut={() => void persistNow(drafts[activeSection], title, activeSection)}
                 />
-              )}
-
-              {mode === "split" && (
-                <div className="split-grid">
-                  <NotionEditor
-                    value={drafts[activeSection]}
-                    onChange={handleMdChange}
+              </section>
+              <section className="split-preview-pane" aria-label="Live preview">
+                <div className="editor-pane-label">Preview</div>
+                {renderedMarkdown.trim() ? (
+                  <MarkdownRenderer
+                    markdown={renderedMarkdown}
+                    videoId={pack.metadata.video_id}
+                    isCustomNote={pack.is_custom_note}
                     allItems={allItems}
-                    onSaveShortcut={() => void persistNow(drafts[activeSection], title, activeSection)}
+                    onNavigateNote={onNavigateNote}
+                    onCreateLinkedNote={onCreateLinkedNote}
+                    onToggleCheckbox={handleToggleCheckbox}
                   />
-                  <div className="split-preview-pane">
-                    <MarkdownRenderer
-                      markdown={renderedMarkdown}
-                      videoId={pack.metadata.video_id}
-                      isCustomNote={pack.is_custom_note}
-                      allItems={allItems}
-                      onNavigateNote={onNavigateNote}
-                      onCreateLinkedNote={onCreateLinkedNote}
-                      onToggleCheckbox={handleToggleCheckbox}
-                    />
-                  </div>
-                </div>
-              )}
-            </>
+                ) : (
+                  <p className="editor-preview-empty">
+                    Start writing, or type <code>/</code> to add a block.
+                  </p>
+                )}
+              </section>
+            </div>
+          ) : (
+            <BlockCanvasEditor
+              noteId={pack.metadata.video_id}
+              value={drafts[activeSection]}
+              noteTitle={title}
+              hideDuplicateTitle={activeSection === "notes"}
+              isCustomNote={pack.is_custom_note}
+              allItems={allItems}
+              onChange={handleMdChange}
+              onNavigateNote={onNavigateNote}
+              onCreateLinkedNote={onCreateLinkedNote}
+              onSaveShortcut={() => void persistNow(drafts[activeSection], title, activeSection)}
+            />
           )}
 
           {pack.backlinks && pack.backlinks.length > 0 && (

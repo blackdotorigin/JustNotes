@@ -610,7 +610,7 @@ impl Database {
         .bind(&metadata.status)
         .bind(is_custom_note)
         .bind(file_path)
-        .bind(notes_md)
+        .bind(if is_custom_note { "" } else { notes_md })
         .bind(code_snippets_md)
         .bind(diagrams_md)
         .bind(quality_report_md)
@@ -823,10 +823,12 @@ impl Database {
         target_title: &str,
     ) -> Result<Vec<BacklinkItem>> {
         let slug = target_id.strip_prefix("note-").unwrap_or(target_id);
+        let title_slug = crate::slugify(target_title);
         let keys = vec![
             target_id.to_ascii_lowercase(),
             slug.to_ascii_lowercase(),
             target_title.trim().to_ascii_lowercase(),
+            title_slug,
         ];
 
         let rows = sqlx::query(
@@ -861,6 +863,7 @@ impl Database {
         section: &str,
         content: &str,
         new_title: Option<&str>,
+        file_path: Option<&str>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let col = match section {
@@ -869,14 +872,28 @@ impl Database {
             "code" => "code_snippets_md",
             _ => return Ok(false),
         };
+        let is_custom_note: bool = sqlx::query_scalar(
+            "SELECT is_custom_note FROM packs WHERE video_id = $1 AND owner_id = $2",
+        )
+        .bind(video_id)
+        .bind(owner_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        let stored_content = if section == "notes" && is_custom_note {
+            ""
+        } else {
+            content
+        };
 
         let q = format!(
-            "UPDATE packs SET {col} = $3, updated_at = now() WHERE video_id = $1 AND owner_id = $2"
+            "UPDATE packs SET {col} = $3, file_path = COALESCE($4, file_path), updated_at = now() WHERE video_id = $1 AND owner_id = $2"
         );
         let res = sqlx::query(&q)
             .bind(video_id)
             .bind(owner_id)
-            .bind(content)
+            .bind(stored_content)
+            .bind(file_path)
             .execute(&mut *tx)
             .await?;
         if res.rows_affected() == 0 {
@@ -914,6 +931,34 @@ impl Database {
         Ok(true)
     }
 
+    pub async fn is_custom_note_for_owner(&self, owner_id: Uuid, video_id: &str) -> Result<bool> {
+        let is_custom_note: Option<bool> = sqlx::query_scalar(
+            "SELECT is_custom_note FROM packs WHERE video_id = $1 AND owner_id = $2",
+        )
+        .bind(video_id)
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(is_custom_note.unwrap_or(false))
+    }
+
+    pub async fn clear_custom_note_body_for_owner(
+        &self,
+        owner_id: Uuid,
+        video_id: &str,
+        file_path: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE packs SET notes_md = '', file_path = $3, updated_at = now() WHERE video_id = $1 AND owner_id = $2 AND is_custom_note = true",
+        )
+        .bind(video_id)
+        .bind(owner_id)
+        .bind(file_path)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn delete_pack_for_owner(&self, owner_id: Uuid, video_id: &str) -> Result<bool> {
         let res = sqlx::query("DELETE FROM packs WHERE video_id = $1 AND owner_id = $2")
             .bind(video_id)
@@ -941,6 +986,23 @@ impl Database {
         )
         .bind(owner_id)
         .bind(query)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(row_to_pack_summary).collect())
+    }
+
+    pub async fn list_custom_notes_for_owner(&self, owner_id: Uuid) -> Result<Vec<PackSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT video_id, title, channel, duration_secs, transcript_source,
+                   transcript_language, frame_count, processed_at, is_custom_note, file_path
+            FROM packs
+            WHERE owner_id = $1 AND is_custom_note = true
+            ORDER BY processed_at DESC
+            "#,
+        )
+        .bind(owner_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -1099,10 +1161,11 @@ mod tests {
 
     #[test]
     fn extracts_wiki_links_and_ignores_timestamp_markdown_links() {
-        let md = "See [[Python OOP]] and [[Classes|class basics]] at [[00:02](https://youtu.be/x)]";
+        let md = "See [[Python OOP]], [[yt-pack-1|Classes]], and [[note-user-topic|Topic]] at [[00:02](https://youtu.be/x)]";
         let targets = extract_wiki_targets(md);
         assert!(targets.contains("python oop"));
-        assert!(targets.contains("classes"));
-        assert_eq!(targets.len(), 2);
+        assert!(targets.contains("yt-pack-1"));
+        assert!(targets.contains("note-user-topic"));
+        assert_eq!(targets.len(), 3);
     }
 }

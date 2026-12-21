@@ -378,17 +378,21 @@ export const ChatWithAiModal: React.FC<Props> = ({
             void sendMessage();
           }}
         >
-          <input
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder={
-              localReady
-                ? `Ask ${tierSpec.modelName} anything offline…`
-                : "Test local AI or ask a question…"
-            }
-            disabled={sending}
-          />
+          <div className="chat-composer-field">
+            <textarea
+              rows={2}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder={
+                localReady
+                  ? `Ask ${tierSpec.modelName} anything offline…`
+                  : "Test local AI or ask a question…"
+              }
+              aria-label="Message to AI"
+              disabled={sending}
+            />
+            <small className="chat-composer-hint">Enter for a new line</small>
+          </div>
           <button
             type="submit"
             className="accent-btn chat-send-btn"
@@ -396,6 +400,7 @@ export const ChatWithAiModal: React.FC<Props> = ({
             aria-label="Send message"
           >
             {sending ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
+            {sending ? "Sending…" : "Send"}
           </button>
         </form>
       </div>

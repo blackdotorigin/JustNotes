@@ -9,14 +9,15 @@ use auth::{
     verify_password, AdminUser, AuthUser, Role, SESSION_TTL_DAYS,
 };
 use axum::{
-    body::Body,
-    extract::{Path as AxumPath, Query, Request, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
     Json, Router,
 };
+use calamine::{open_workbook_auto_from_rs, Reader};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use clap::Parser;
 use db::{Database, QueuedJobPayload};
@@ -30,6 +31,7 @@ use justnotes_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock, Semaphore};
@@ -39,6 +41,12 @@ use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
 const STANDALONE_PREFIX: &str = "note-";
+const MAX_NOTE_ATTACHMENT_BYTES: usize = 12 * 1024 * 1024;
+const MAX_ATTACHMENT_OUTPUT_CHARS: usize = 100_000;
+const MAX_ATTACHMENT_ROWS: usize = 100;
+const MAX_ATTACHMENT_COLUMNS: usize = 20;
+const MAX_ATTACHMENT_SHEETS: usize = 20;
+const MAX_ATTACHMENT_CELL_CHARS: usize = 500;
 
 #[derive(Parser, Debug)]
 #[command(name = "justnotes-server", about = "JustNotes Axum API server")]
@@ -105,6 +113,20 @@ struct CreateJobRequest {
 struct CreateNoteRequest {
     title: String,
     content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NoteAttachmentQuery {
+    filename: String,
+}
+
+#[derive(Debug, Serialize)]
+struct NoteAttachmentResponse {
+    filename: String,
+    original_filename: String,
+    content_type: String,
+    extracted_markdown: String,
+    extraction_warning: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,6 +432,10 @@ async fn main() -> anyhow::Result<()> {
             get(get_pack).put(update_pack).delete(delete_pack),
         )
         .route("/api/packs/{video_id}/clean-ocr", post(clean_pack_ocr_handler))
+        .route(
+            "/api/packs/{video_id}/attachments",
+            post(upload_pack_attachment).layer(DefaultBodyLimit::max(MAX_NOTE_ATTACHMENT_BYTES)),
+        )
         // Admin-only RBAC routes
         .route("/api/admin/stats", get(admin_stats_handler))
         .route("/api/admin/users", get(admin_list_users_handler))
@@ -417,6 +443,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/users/{id}/status", patch(admin_update_status_handler))
         // Authenticated, ownership-checked image serving (replaces open ServeDir on output_root)
         .route("/assets/{video_id}/images/{filename}", get(serve_pack_image))
+        .route(
+            "/assets/{video_id}/attachments/{filename}",
+            get(serve_pack_attachment),
+        )
         .with_state(state)
         .merge(protected_uploads)
         .layer(cors);
@@ -930,6 +960,387 @@ async fn serve_pack_image(
     }
 }
 
+async fn upload_pack_attachment(
+    user: AuthUser,
+    State(state): State<AppState>,
+    AxumPath(video_id): AxumPath<String>,
+    Query(query): Query<NoteAttachmentQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !is_safe_id(&video_id) || video_id.starts_with('_') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid note id" })),
+        )
+            .into_response();
+    }
+    if query.filename.trim().is_empty()
+        || query.filename.len() > 255
+        || query.filename.contains(['/', '\\'])
+        || query.filename.chars().any(char::is_control)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid attachment filename" })),
+        )
+            .into_response();
+    }
+    if body.is_empty() || body.len() > MAX_NOTE_ATTACHMENT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "Attachments must be between 1 byte and 12 MB." })),
+        )
+            .into_response();
+    }
+
+    let extension = Path::new(&query.filename)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let Some(content_type) = note_attachment_content_type(&extension) else {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({
+                "error": "Supported files are PDF, CSV, XLS, XLSX, PNG, JPG, GIF, WebP, and common audio formats."
+            })),
+        )
+            .into_response();
+    };
+
+    let attachment_dir = match note_attachment_dir(&state, &user, &video_id).await {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Note or study pack not found" })),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            tracing::error!("Attachment ownership lookup failed: {error}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Could not verify note ownership" })),
+            )
+                .into_response();
+        }
+    };
+
+    let filename = format!("attachment-{}.{}", Uuid::new_v4().simple(), extension);
+    if let Err(error) = tokio::fs::create_dir_all(&attachment_dir).await {
+        tracing::error!("Could not create attachment directory: {error}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Could not save attachment" })),
+        )
+            .into_response();
+    }
+    if let Err(error) = tokio::fs::write(attachment_dir.join(&filename), &body).await {
+        tracing::error!("Could not save attachment: {error}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Could not save attachment" })),
+        )
+            .into_response();
+    }
+
+    let extraction_extension = extension.clone();
+    let extraction_bytes = body.to_vec();
+    let (extracted_markdown, extraction_warning) = match tokio::task::spawn_blocking(move || {
+        extract_note_attachment(&extraction_extension, &extraction_bytes)
+    })
+    .await
+    {
+        Ok(Ok(markdown)) => (markdown, None),
+        Ok(Err(error)) => {
+            tracing::warn!("Could not extract note attachment text: {error}");
+            (String::new(), Some(error))
+        }
+        Err(error) => {
+            tracing::error!("Attachment extraction task failed: {error}");
+            (
+                String::new(),
+                Some(
+                    "The original file was saved, but its text could not be extracted.".to_string(),
+                ),
+            )
+        }
+    };
+
+    Json(NoteAttachmentResponse {
+        filename,
+        original_filename: query.filename,
+        content_type: content_type.to_string(),
+        extracted_markdown,
+        extraction_warning,
+    })
+    .into_response()
+}
+
+async fn serve_pack_attachment(
+    user: AuthUser,
+    State(state): State<AppState>,
+    AxumPath((video_id, filename)): AxumPath<(String, String)>,
+) -> impl IntoResponse {
+    if !is_safe_id(&video_id)
+        || video_id.starts_with('_')
+        || !is_safe_id(&filename)
+        || filename.starts_with('.')
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid attachment path").into_response();
+    }
+
+    let extension = Path::new(&filename)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let Some(content_type) = note_attachment_content_type(&extension) else {
+        return (StatusCode::FORBIDDEN, "Unsupported attachment type").into_response();
+    };
+
+    let attachment_dir = match note_attachment_dir(&state, &user, &video_id).await {
+        Ok(Some(path)) => path,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Attachment not found").into_response(),
+        Err(error) => {
+            tracing::error!("Attachment ownership lookup failed: {error}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Attachment lookup failed",
+            )
+                .into_response();
+        }
+    };
+    match tokio::fs::read(attachment_dir.join(&filename)).await {
+        Ok(bytes) => {
+            let disposition = if content_type.starts_with("image/")
+                || content_type.starts_with("audio/")
+            {
+                "inline"
+            } else {
+                "attachment"
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CACHE_CONTROL, "private, max-age=3600")
+                .header("X-Content-Type-Options", "nosniff")
+                .header(header::CONTENT_DISPOSITION, disposition)
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (StatusCode::NOT_FOUND, "Attachment not found").into_response()
+        }
+        Err(error) => {
+            tracing::error!("Could not read attachment: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Attachment read failed").into_response()
+        }
+    }
+}
+
+async fn note_attachment_dir(
+    state: &AppState,
+    user: &AuthUser,
+    video_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(ref db) = state.db {
+        return db
+            .get_pack_asset_dir(video_id, user.id, user.role.is_admin())
+            .await
+            .map(|asset_dir| {
+                asset_dir
+                    .filter(|dir| is_safe_id(dir) && !dir.starts_with('_'))
+                    .map(|dir| state.output_root.join(dir).join("attachments"))
+            })
+            .map_err(|error| error.to_string());
+    }
+
+    if let Some(markdown_path) = resolve_standalone_md_path(&state.output_root, video_id) {
+        let Some(stem) = markdown_path.file_stem() else {
+            return Ok(None);
+        };
+        return Ok(markdown_path
+            .parent()
+            .map(|parent| parent.join(stem).join("attachments")));
+    }
+
+    let pack_dir = state.output_root.join(video_id);
+    if pack_dir.join("metadata.json").is_file() {
+        return Ok(Some(pack_dir.join("attachments")));
+    }
+    Ok(None)
+}
+
+fn note_attachment_content_type(extension: &str) -> Option<&'static str> {
+    match extension {
+        "pdf" => Some("application/pdf"),
+        "csv" => Some("text/csv; charset=utf-8"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "m4a" | "mp4" => Some("audio/mp4"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "webm" => Some("audio/webm"),
+        "aac" => Some("audio/aac"),
+        _ => None,
+    }
+}
+
+fn extract_note_attachment(extension: &str, bytes: &[u8]) -> Result<String, String> {
+    let (markdown, truncated) = match extension {
+        "pdf" => {
+            let text = pdf_extract::extract_text_from_mem(bytes)
+                .map_err(|error| format!("The PDF text could not be extracted: {error}"))?;
+            (text, false)
+        }
+        "csv" => extract_csv_markdown(bytes)?,
+        "xls" | "xlsx" => extract_spreadsheet_markdown(bytes)?,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "m4a" | "mp4" | "mp3" | "wav" | "ogg"
+        | "oga" | "webm" | "aac" => return Ok(String::new()),
+        _ => return Err("This file type is not supported.".to_string()),
+    };
+
+    let trimmed = markdown.trim();
+    if trimmed.is_empty() {
+        return Err("No readable text was found. The original file is attached.".to_string());
+    }
+    let mut output: String = trimmed.chars().take(MAX_ATTACHMENT_OUTPUT_CHARS).collect();
+    let output_was_truncated = trimmed.chars().count() > MAX_ATTACHMENT_OUTPUT_CHARS;
+    if truncated || output_was_truncated {
+        output.push_str("\n\n> Preview shortened. The original file is attached.");
+    }
+    Ok(output)
+}
+
+fn extract_csv_markdown(bytes: &[u8]) -> Result<(String, bool), String> {
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(bytes);
+    let headers = reader
+        .headers()
+        .map_err(|error| format!("The CSV could not be read: {error}"))?
+        .clone();
+    let column_count = headers.len().min(MAX_ATTACHMENT_COLUMNS);
+    if column_count == 0 {
+        return Err("The CSV does not contain any columns.".to_string());
+    }
+
+    let mut output = String::new();
+    let header_cells: Vec<String> = headers
+        .iter()
+        .take(column_count)
+        .map(markdown_table_cell)
+        .collect();
+    append_markdown_table_row(&mut output, &header_cells);
+    append_markdown_table_row(&mut output, &vec!["---".to_string(); column_count]);
+
+    let mut truncated = headers.len() > MAX_ATTACHMENT_COLUMNS;
+    for (row_index, row) in reader.records().take(MAX_ATTACHMENT_ROWS + 1).enumerate() {
+        let row = row.map_err(|error| format!("The CSV could not be read: {error}"))?;
+        if row_index == MAX_ATTACHMENT_ROWS {
+            truncated = true;
+            break;
+        }
+        if row.len() > MAX_ATTACHMENT_COLUMNS {
+            truncated = true;
+        }
+        let cells: Vec<String> = (0..column_count)
+            .map(|index| markdown_table_cell(row.get(index).unwrap_or_default()))
+            .collect();
+        append_markdown_table_row(&mut output, &cells);
+    }
+    Ok((output, truncated))
+}
+
+fn extract_spreadsheet_markdown(bytes: &[u8]) -> Result<(String, bool), String> {
+    let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes.to_vec()))
+        .map_err(|error| format!("The spreadsheet could not be read: {error}"))?;
+    let sheet_names = workbook.sheet_names().to_vec();
+    if sheet_names.is_empty() {
+        return Err("The spreadsheet does not contain any sheets.".to_string());
+    }
+
+    let mut output = String::new();
+    let mut truncated = sheet_names.len() > MAX_ATTACHMENT_SHEETS;
+    for sheet_name in sheet_names.iter().take(MAX_ATTACHMENT_SHEETS) {
+        let range = workbook
+            .worksheet_range(sheet_name)
+            .map_err(|error| format!("A spreadsheet sheet could not be read: {error}"))?;
+        let column_count = range.width().min(MAX_ATTACHMENT_COLUMNS);
+        if column_count == 0 {
+            continue;
+        }
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        output.push_str("### ");
+        output.push_str(&markdown_table_cell(sheet_name));
+        output.push_str("\n\n");
+
+        let mut rows = range.rows().take(MAX_ATTACHMENT_ROWS + 1);
+        let Some(headers) = rows.next() else {
+            continue;
+        };
+        if range.width() > MAX_ATTACHMENT_COLUMNS {
+            truncated = true;
+        }
+        let header_cells: Vec<String> = (0..column_count)
+            .map(|index| {
+                headers
+                    .get(index)
+                    .map(ToString::to_string)
+                    .as_deref()
+                    .map(markdown_table_cell)
+                    .unwrap_or_default()
+            })
+            .collect();
+        append_markdown_table_row(&mut output, &header_cells);
+        append_markdown_table_row(&mut output, &vec!["---".to_string(); column_count]);
+
+        for (row_index, row) in rows.enumerate() {
+            if row_index == MAX_ATTACHMENT_ROWS {
+                truncated = true;
+                break;
+            }
+            let cells: Vec<String> = (0..column_count)
+                .map(|index| {
+                    row.get(index)
+                        .map(ToString::to_string)
+                        .as_deref()
+                        .map(markdown_table_cell)
+                        .unwrap_or_default()
+                })
+                .collect();
+            append_markdown_table_row(&mut output, &cells);
+        }
+    }
+    Ok((output, truncated))
+}
+
+fn markdown_table_cell(value: &str) -> String {
+    value
+        .chars()
+        .take(MAX_ATTACHMENT_CELL_CHARS)
+        .map(|character| match character {
+            '|' => "\\|".to_string(),
+            '\n' | '\r' => " ".to_string(),
+            c if c.is_control() => " ".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+fn append_markdown_table_row(output: &mut String, cells: &[String]) {
+    output.push_str("| ");
+    output.push_str(&cells.join(" | "));
+    output.push_str(" |\n");
+}
+
 async fn search_packs(
     user: AuthUser,
     State(state): State<AppState>,
@@ -940,14 +1351,48 @@ async fn search_packs(
         return (StatusCode::OK, Json(Vec::<PackSummary>::new())).into_response();
     }
     if let Some(ref db) = state.db {
-        return match db.search_packs_for_owner(user.id, q).await {
-            Ok(results) => (StatusCode::OK, Json(results)).into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Search failed: {e}") })),
-            )
-                .into_response(),
+        let mut results = match db.search_packs_for_owner(user.id, q).await {
+            Ok(results) => results,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("Search failed: {error}") })),
+                )
+                    .into_response()
+            }
         };
+        let custom_notes = match db.list_custom_notes_for_owner(user.id).await {
+            Ok(notes) => notes,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("Search failed: {error}") })),
+                )
+                    .into_response()
+            }
+        };
+        let query = q.to_lowercase();
+        for note in custom_notes {
+            if results.iter().any(|result| result.video_id == note.video_id) {
+                continue;
+            }
+            let Some(path) = database_note_markdown_path(&state.output_root, &note.video_id) else {
+                continue;
+            };
+            match tokio::fs::read_to_string(path).await {
+                Ok(content) if content.to_lowercase().contains(&query) => results.push(note),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": format!("Could not search Markdown notes: {error}") })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        return (StatusCode::OK, Json(results)).into_response();
     }
 
     (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "DB required" }))).into_response()
@@ -1638,6 +2083,14 @@ fn resolve_standalone_md_path(output_root: &Path, id: &str) -> Option<PathBuf> {
     None
 }
 
+fn database_note_markdown_path(output_root: &Path, id: &str) -> Option<PathBuf> {
+    let slug = id.strip_prefix(STANDALONE_PREFIX)?;
+    if !is_safe_id(slug) {
+        return None;
+    }
+    Some(output_root.join("notes").join(format!("{slug}.md")))
+}
+
 fn build_standalone_metadata(id: &str, title: String, path: &Path) -> VideoMetadata {
     VideoMetadata {
         video_id: id.to_string(),
@@ -1655,6 +2108,48 @@ fn build_standalone_metadata(id: &str, title: String, path: &Path) -> VideoMetad
         status: "note".to_string(),
         warnings: Vec::new(),
     }
+}
+
+async fn load_database_note_markdown(
+    db: &Database,
+    output_root: &Path,
+    owner_id: Uuid,
+    mut detail: PackDetail,
+) -> Result<PackDetail, String> {
+    let path = database_note_markdown_path(output_root, &detail.metadata.video_id)
+        .ok_or_else(|| "Invalid standalone note path".to_string())?;
+    let file_path = path.to_string_lossy().into_owned();
+    let legacy_markdown = detail.notes_md.clone();
+
+    let markdown = match tokio::fs::read_to_string(&path).await {
+        Ok(markdown) => markdown,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|error| format!("Could not create notes directory: {error}"))?;
+            }
+            tokio::fs::write(&path, &legacy_markdown)
+                .await
+                .map_err(|error| format!("Could not migrate note to Markdown file: {error}"))?;
+            legacy_markdown
+        }
+        Err(error) => return Err(format!("Could not read Markdown note: {error}")),
+    };
+
+    if !legacy_markdown.is_empty() || detail.file_path.as_deref() != Some(file_path.as_str()) {
+        if !db
+            .clear_custom_note_body_for_owner(owner_id, &detail.metadata.video_id, &file_path)
+            .await
+            .map_err(|error| format!("Could not update note index: {error}"))?
+        {
+            return Err("Note ownership changed while migrating Markdown".to_string());
+        }
+    }
+
+    detail.notes_md = markdown;
+    detail.file_path = Some(file_path);
+    Ok(detail)
 }
 
 fn read_dotenv_var(key: &str) -> Option<String> {
@@ -1781,9 +2276,18 @@ async fn create_note(
         )
     });
 
-    // When Postgres is configured, save standalone notes directly to the database, namespaced per user.
+    // Keep custom note bodies on disk; Postgres stores only their index and backlinks.
     if let Some(ref db) = state.db {
         let prefix = owner_prefix(user.id);
+        let notes_dir = state.output_root.join("notes");
+        if let Err(error) = tokio::fs::create_dir_all(&notes_dir).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Failed to create notes dir: {error}") })),
+            )
+                .into_response();
+        }
+
         let mut slug = base_slug.clone();
         let mut counter = 2usize;
         loop {
@@ -1793,7 +2297,15 @@ async fn create_note(
                     slug = format!("{base_slug}-{counter}");
                     counter += 1;
                 }
-                Ok(false) => break,
+                Ok(false)
+                    if !notes_dir.join(format!("{prefix}-{slug}.md")).exists() =>
+                {
+                    break
+                }
+                Ok(false) => {
+                    slug = format!("{base_slug}-{counter}");
+                    counter += 1;
+                }
                 Err(e) => {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1805,8 +2317,17 @@ async fn create_note(
         }
 
         let id = format!("{STANDALONE_PREFIX}{prefix}-{slug}");
+        let file_path = notes_dir.join(format!("{prefix}-{slug}.md"));
+        if let Err(error) = tokio::fs::write(&file_path, &body).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Failed to save note: {error}") })),
+            )
+                .into_response();
+        }
+
         let metadata = VideoMetadata {
-            video_id: id,
+            video_id: id.clone(),
             title: title.to_string(),
             channel: Some(user.display_name.clone()),
             source_url: String::new(),
@@ -1822,10 +2343,23 @@ async fn create_note(
             warnings: Vec::new(),
         };
 
+        let file_path_string = file_path.to_string_lossy().into_owned();
         if let Err(e) = db
-            .upsert_pack(Some(user.id), None, &metadata, &[], &body, "", "", "", true, None)
+            .upsert_pack(
+                Some(user.id),
+                None,
+                &metadata,
+                &[],
+                &body,
+                "",
+                "",
+                "",
+                true,
+                Some(&file_path_string),
+            )
             .await
         {
+            let _ = tokio::fs::remove_file(&file_path).await;
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("Failed to save note to database: {e}") })),
@@ -1841,7 +2375,7 @@ async fn create_note(
             code_snippets_md: String::new(),
             quality_report_md: String::new(),
             is_custom_note: true,
-            file_path: None,
+            file_path: Some(file_path_string),
             backlinks: Vec::new(),
         };
         return (StatusCode::CREATED, Json(detail)).into_response();
@@ -1997,13 +2531,16 @@ fn compute_backlinks(
     target_title: &str,
 ) -> Vec<BacklinkItem> {
     let target_slug = target_id.strip_prefix(STANDALONE_PREFIX).unwrap_or(target_id);
+    let target_title_slug = slugify(target_title);
     let mut needles = vec![
         format!("[[{}]]", target_title.trim().to_ascii_lowercase()),
         format!("[[{}]]", target_id.to_ascii_lowercase()),
         format!("[[{}]]", target_slug.to_ascii_lowercase()),
+        format!("[[{target_title_slug}]]"),
     ];
     let prefix_title = format!("[[{}|", target_title.trim().to_ascii_lowercase());
     let prefix_id = format!("[[{}|", target_id.to_ascii_lowercase());
+    let prefix_title_slug = format!("[[{target_title_slug}|");
     needles.retain(|n| n.len() > 4);
 
     let matches_content = |content: &str| -> bool {
@@ -2011,6 +2548,7 @@ fn compute_backlinks(
         needles.iter().any(|n| low.contains(n.as_str()))
             || low.contains(&prefix_title)
             || low.contains(&prefix_id)
+            || low.contains(&prefix_title_slug)
     };
 
     let mut backlinks = Vec::new();
@@ -2098,6 +2636,19 @@ async fn get_pack(
 
     if let Some(ref db) = state.db {
         return match db.get_pack_for_owner(&video_id, user.id).await {
+            Ok(Some(detail)) if detail.is_custom_note => {
+                match load_database_note_markdown(db, &state.output_root, user.id, detail).await {
+                    Ok(detail) => (StatusCode::OK, Json(detail)).into_response(),
+                    Err(error) => {
+                        tracing::error!("Could not load Markdown note {video_id}: {error}");
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": "Could not load Markdown note" })),
+                        )
+                            .into_response()
+                    }
+                }
+            }
             Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
             Ok(None) => (
                 StatusCode::NOT_FOUND,
@@ -2198,6 +2749,71 @@ async fn update_pack(
             )
                 .into_response();
         }
+        let mut file_path = None;
+        if section == "notes" {
+            match db.is_custom_note_for_owner(user.id, &video_id).await {
+                Ok(true) => {
+                    let detail = match db.get_pack_for_owner(&video_id, user.id).await {
+                        Ok(Some(detail)) => detail,
+                        Ok(None) => {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "error": "Note or study pack not found" })),
+                            )
+                                .into_response()
+                        }
+                        Err(error) => {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "error": format!("Failed to load note: {error}") })),
+                            )
+                                .into_response()
+                        }
+                    };
+                    let detail = match load_database_note_markdown(
+                        db,
+                        &state.output_root,
+                        user.id,
+                        detail,
+                    )
+                    .await
+                    {
+                        Ok(detail) => detail,
+                        Err(error) => {
+                            tracing::error!("Could not prepare Markdown note {video_id}: {error}");
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "error": "Could not prepare Markdown note" })),
+                            )
+                                .into_response();
+                        }
+                    };
+                    let Some(path) = detail.file_path.as_deref() else {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": "Markdown note path is missing" })),
+                        )
+                            .into_response();
+                    };
+                    if let Err(error) = tokio::fs::write(path, &req.content).await {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": format!("Failed to save note: {error}") })),
+                        )
+                            .into_response();
+                    }
+                    file_path = detail.file_path;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": format!("Failed to check note: {error}") })),
+                    )
+                        .into_response()
+                }
+            }
+        }
         let slug = video_id.strip_prefix(STANDALONE_PREFIX).unwrap_or(&video_id);
         let title_opt = req
             .title
@@ -2216,6 +2832,7 @@ async fn update_pack(
                 section,
                 &req.content,
                 title_opt.as_deref(),
+                file_path.as_deref(),
             )
             .await
         {
@@ -2754,23 +3371,60 @@ async fn delete_pack(
     }
 
     if let Some(ref db) = state.db {
-        return match db.delete_pack_for_owner(user.id, &video_id).await {
-            Ok(true) => (
-                StatusCode::OK,
-                Json(serde_json::json!({ "status": "deleted" })),
-            )
-                .into_response(),
+        let is_custom_note = match db.is_custom_note_for_owner(user.id, &video_id).await {
+            Ok(is_custom_note) => is_custom_note,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("Failed to load note: {error}") })),
+                )
+                    .into_response()
+            }
+        };
+        match db.delete_pack_for_owner(user.id, &video_id).await {
+            Ok(true) => {
+                if is_custom_note {
+                    if let Some(markdown_path) =
+                        database_note_markdown_path(&state.output_root, &video_id)
+                    {
+                        if let Err(error) = tokio::fs::remove_file(markdown_path).await {
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({ "error": format!("Note deleted but its Markdown file could not be removed: {error}") })),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                    let asset_dir = state.output_root.join(&video_id);
+                    if let Err(error) = tokio::fs::remove_dir_all(asset_dir).await {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "error": format!("Note deleted but its attachments could not be removed: {error}") })),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "status": "deleted" })),
+                )
+                    .into_response()
+            }
             Ok(false) => (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({ "error": "Not found" })),
             )
                 .into_response(),
-            Err(e) => (
+            Err(error) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Failed to delete from database: {e}") })),
+                Json(serde_json::json!({ "error": format!("Failed to delete from database: {error}") })),
             )
                 .into_response(),
-        };
+        }
     }
 
     if let Some(md_path) = resolve_standalone_md_path(&state.output_root, &video_id) {
@@ -2808,5 +3462,61 @@ async fn delete_pack(
             Json(serde_json::json!({ "error": format!("Delete failed: {e}") })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod note_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn csv_import_escapes_pipes_and_flattens_multiline_cells() {
+        let markdown =
+            extract_note_attachment("csv", b"name,notes\nAda,\"a|b\nsecond\"\n").unwrap();
+
+        assert!(markdown.contains("| name | notes |"));
+        assert!(markdown.contains("| Ada | a\\|b second |"));
+    }
+
+    #[test]
+    fn csv_import_limits_rows_and_reports_truncation() {
+        let mut csv = String::from("name\n");
+        for row in 0..=MAX_ATTACHMENT_ROWS {
+            csv.push_str(&format!("row-{row}\n"));
+        }
+
+        let markdown = extract_note_attachment("csv", csv.as_bytes()).unwrap();
+
+        assert!(markdown.contains("row-99"));
+        assert!(!markdown.contains("row-100"));
+        assert!(markdown.contains("Preview shortened"));
+    }
+
+    #[test]
+    fn photo_import_has_no_text_extraction() {
+        assert_eq!(extract_note_attachment("png", b"image bytes").unwrap(), "");
+    }
+
+    #[test]
+    fn voice_note_import_has_no_text_extraction() {
+        assert_eq!(extract_note_attachment("webm", b"audio bytes").unwrap(), "");
+    }
+
+    #[test]
+    fn backlinks_match_stable_ids_and_title_slugs() {
+        let output_root = std::env::temp_dir().join(format!("justnotes-backlinks-{}", Uuid::new_v4()));
+        let notes_dir = output_root.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::write(
+            notes_dir.join("source.md"),
+            "# Source\n\n[[yt-pack-1|Target Note]] and [[target-note]]\n",
+        )
+        .unwrap();
+
+        let backlinks = compute_backlinks(&output_root, "yt-pack-1", "Target Note");
+
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].video_id, "note-source");
+        std::fs::remove_dir_all(output_root).unwrap();
     }
 }

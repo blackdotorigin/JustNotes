@@ -1,0 +1,4 @@
+<resources>
+    <color name="justnotes_icon_background">#183C32</color>
+    <item name="ic_launcher_round" type="mipmap">@mipmap/ic_launcher</item>
+</resources>

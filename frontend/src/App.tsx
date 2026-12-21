@@ -277,8 +277,7 @@ export const App: React.FC = () => {
       setError(null);
       const created = await createNote({
         title: noteTitle,
-        content:
-          `# ${noteTitle}\n\nWrite Markdown directly, type \`/\` for tables & code blocks, or type \`[[\` to link another note.\n\n| Topic | Notes | Status |\n| :--- | :--- | :--- |\n| | | |\n`
+        content: ""
       });
       void savePackLocal(created);
       await refreshLists();
@@ -441,7 +440,7 @@ export const App: React.FC = () => {
   if (authChecking) {
     return (
       <div className="auth-loading">
-        <div className="auth-brand-mark">J</div>
+        <img className="auth-brand-mark app-logo" src="/justnotes-mark.svg" alt="" />
         <span>Loading JustNotes...</span>
       </div>
     );
@@ -486,7 +485,7 @@ export const App: React.FC = () => {
       <aside className={`sidebar ${sidebarOpen ? "" : "closed"}`}>
         <div className="sidebar-header">
           <div className="workspace-brand">
-            <span className="brand-mark">J</span>
+            <img className="brand-mark app-logo" src="/justnotes-mark.svg" alt="" />
             <span>JustNotes</span>
           </div>
           <div className="sidebar-header-actions">
@@ -878,7 +877,7 @@ export const App: React.FC = () => {
               {sidebarOpen ? <PanelLeftClose size={19} /> : <PanelLeftOpen size={19} />}
             </button>
             <div className="home-brand">
-              <span className="brand-mark">J</span>
+              <img className="brand-mark app-logo" src="/justnotes-mark.svg" alt="" />
               <span>JustNotes</span>
             </div>
             <span className="home-avatar" aria-label={`Signed in as ${user.display_name}`}>

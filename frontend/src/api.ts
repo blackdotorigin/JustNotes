@@ -10,6 +10,7 @@ import type {
   CreateJobPayload,
   CreateNotePayload,
   JobRecord,
+  NoteAttachmentResponse,
   PackDetail,
   PackSummary,
   ToolAvailability,
@@ -339,6 +340,58 @@ export function updatePack(videoId: string, payload: UpdatePackPayload): Promise
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
   });
+}
+
+export async function uploadNoteAttachment(
+  videoId: string,
+  file: File
+): Promise<NoteAttachmentResponse> {
+  const url = apiUrl(
+    `/api/packs/${encodeURIComponent(videoId)}/attachments?filename=${encodeURIComponent(file.name)}`
+  );
+  if (isCapacitorShell() && !getApiBaseUrl()) {
+    throw new HttpError(0, "Please enter your JustNotes server URL above before signing in.");
+  }
+  const res = await fetch(url, {
+    method: "POST",
+    credentials: isCrossOriginUrl(url) ? "omit" : "include",
+    headers: authHeaders({ "Content-Type": "application/octet-stream" }),
+    body: file
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    if (res.status === 401) {
+      setAuthToken(null);
+      unauthorizedHandler?.();
+    }
+    if (res.status === 405) {
+      throw new HttpError(
+        res.status,
+        "This JustNotes server does not support note attachments yet. Update or redeploy the server, then try again."
+      );
+    }
+    throw new HttpError(res.status, parseErrorText(text, res.status));
+  }
+  return res.json() as Promise<NoteAttachmentResponse>;
+}
+
+export async function fetchNoteAttachment(videoId: string, filename: string): Promise<Blob> {
+  const url = apiUrl(
+    `/assets/${encodeURIComponent(videoId)}/attachments/${encodeURIComponent(filename)}`
+  );
+  const res = await fetch(url, {
+    credentials: isCrossOriginUrl(url) ? "omit" : "include",
+    headers: authHeaders()
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    if (res.status === 401) {
+      setAuthToken(null);
+      unauthorizedHandler?.();
+    }
+    throw new HttpError(res.status, parseErrorText(text, res.status));
+  }
+  return res.blob();
 }
 
 export function deletePack(videoId: string): Promise<{ status: string }> {
