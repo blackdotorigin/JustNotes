@@ -36,6 +36,12 @@ public class LocalAiPlugin extends Plugin {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
     private volatile boolean downloading = false;
+    private volatile String activeTierId = "";
+    private volatile String activeFileName = "";
+    private volatile long activeBytesDownloaded = 0L;
+    private volatile long activeTotalBytes = 0L;
+    private volatile double activePercent = 0.0;
+    private volatile long activeSpeedBps = 0L;
 
     private File getJustNotesRoot() {
         Context ctx = getContext();
@@ -141,6 +147,14 @@ public class LocalAiPlugin extends Plugin {
             res.put("modelsDir", modelsDir.getAbsolutePath());
             res.put("files", items);
             res.put("downloading", downloading);
+            if (downloading) {
+                res.put("activeTierId", activeTierId);
+                res.put("activeFileName", activeFileName);
+                res.put("activeBytesDownloaded", activeBytesDownloaded);
+                res.put("activeTotalBytes", activeTotalBytes);
+                res.put("activePercent", activePercent);
+                res.put("activeSpeedBps", activeSpeedBps);
+            }
             call.resolve(res);
         } catch (Exception e) {
             call.reject("Failed to list local models: " + e.getMessage(), e);
@@ -225,6 +239,12 @@ public class LocalAiPlugin extends Plugin {
 
         downloading = true;
         cancelRequested.set(false);
+        activeTierId = tierId;
+        activeFileName = fileName;
+        activeBytesDownloaded = existingPart;
+        activeTotalBytes = expectedBytes;
+        activePercent = expectedBytes > 0 ? Math.min(100.0, Math.round((existingPart * 1000.0) / expectedBytes) / 10.0) : 0.0;
+        activeSpeedBps = 0L;
 
         executor.execute(() -> {
             HttpURLConnection conn = null;
@@ -294,6 +314,11 @@ public class LocalAiPlugin extends Plugin {
                 while ((read = in.read(buf)) != -1) {
                     if (cancelRequested.get()) {
                         out.flush();
+                        JSObject cancelEvt = new JSObject();
+                        cancelEvt.put("tierId", tierId);
+                        cancelEvt.put("fileName", fileName);
+                        cancelEvt.put("error", "Download cancelled (partial progress saved for resume).");
+                        notifyListeners("downloadError", cancelEvt);
                         call.reject("Download cancelled (partial progress saved for resume).");
                         return;
                     }
@@ -308,12 +333,17 @@ public class LocalAiPlugin extends Plugin {
                         double pct = totalBytes > 0
                             ? Math.min(100.0, (downloaded * 100.0) / totalBytes)
                             : 0.0;
+                        double roundedPct = Math.round(pct * 10.0) / 10.0;
+                        activeBytesDownloaded = downloaded;
+                        activeTotalBytes = totalBytes;
+                        activePercent = roundedPct;
+                        activeSpeedBps = speedBps;
                         JSObject progress = new JSObject();
                         progress.put("tierId", tierId);
                         progress.put("fileName", fileName);
                         progress.put("bytesDownloaded", downloaded);
                         progress.put("totalBytes", totalBytes);
-                        progress.put("percent", Math.round(pct * 10.0) / 10.0);
+                        progress.put("percent", roundedPct);
                         progress.put("speedBps", speedBps);
                         notifyListeners("downloadProgress", progress);
                     }
@@ -343,11 +373,23 @@ public class LocalAiPlugin extends Plugin {
                 done.put("path", finalFile.getAbsolutePath());
                 done.put("bytes", finalFile.length());
                 done.put("alreadyExisted", false);
+                notifyListeners("downloadComplete", done);
                 call.resolve(done);
             } catch (Exception e) {
+                JSObject errEvt = new JSObject();
+                errEvt.put("tierId", tierId);
+                errEvt.put("fileName", fileName);
+                errEvt.put("error", e.getMessage() != null ? e.getMessage() : "Download failed");
+                notifyListeners("downloadError", errEvt);
                 call.reject("Model download failed: " + e.getMessage(), e);
             } finally {
                 downloading = false;
+                activeTierId = "";
+                activeFileName = "";
+                activeBytesDownloaded = 0L;
+                activeTotalBytes = 0L;
+                activePercent = 0.0;
+                activeSpeedBps = 0L;
                 if (in != null) {
                     try { in.close(); } catch (Exception ignored) {}
                 }

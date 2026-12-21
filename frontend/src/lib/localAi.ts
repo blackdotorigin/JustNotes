@@ -39,6 +39,14 @@ interface PluginListenerHandle {
   remove: () => Promise<void>;
 }
 
+export interface LocalModelsState {
+  files: Record<string, LocalModelFileInfo>;
+  downloading: boolean;
+  activeTierId: ModelTierId | null;
+  activeFileName: string | null;
+  activeProgress: ModelDownloadProgress | null;
+}
+
 interface NativeLocalAiPlugin {
   getStorageInfo: () => Promise<LocalStorageInfo>;
   getEngineStatus: () => Promise<{
@@ -50,6 +58,12 @@ interface NativeLocalAiPlugin {
     modelsDir: string;
     files: LocalModelFileInfo[];
     downloading: boolean;
+    activeTierId?: string;
+    activeFileName?: string;
+    activeBytesDownloaded?: number;
+    activeTotalBytes?: number;
+    activePercent?: number;
+    activeSpeedBps?: number;
   }>;
   downloadModel: (opts: {
     tierId: string;
@@ -73,8 +87,8 @@ interface NativeLocalAiPlugin {
     contextSize?: number;
   }) => Promise<{ text: string }>;
   addListener?: (
-    eventName: "downloadProgress",
-    listener: (event: ModelDownloadProgress) => void
+    eventName: "downloadProgress" | "downloadComplete" | "downloadError",
+    listener: (event: Record<string, unknown>) => void
   ) => Promise<PluginListenerHandle>;
 }
 
@@ -153,36 +167,98 @@ export async function getLocalStorageInfo(): Promise<LocalStorageInfo | null> {
   }
 }
 
-export async function listLocalModels(): Promise<Record<string, LocalModelFileInfo>> {
+export async function getLocalModelsState(): Promise<LocalModelsState> {
   const plugin = getNativePlugin();
-  if (!plugin) return {};
+  if (!plugin) {
+    return {
+      files: {},
+      downloading: false,
+      activeTierId: null,
+      activeFileName: null,
+      activeProgress: null
+    };
+  }
   try {
     const res = await plugin.listModels();
     const map: Record<string, LocalModelFileInfo> = {};
     for (const file of res.files ?? []) {
       map[file.fileName] = file;
     }
-    return map;
+    const rawTier = res.activeTierId;
+    const activeTierId: ModelTierId | null =
+      rawTier === "small" || rawTier === "medium" || rawTier === "high" ? rawTier : null;
+    const activeProgress: ModelDownloadProgress | null =
+      res.downloading && res.activeFileName
+        ? {
+            tierId: res.activeTierId ?? "",
+            fileName: res.activeFileName,
+            bytesDownloaded: res.activeBytesDownloaded ?? 0,
+            totalBytes: res.activeTotalBytes ?? 0,
+            percent: res.activePercent ?? 0,
+            speedBps: res.activeSpeedBps ?? 0
+          }
+        : null;
+    return {
+      files: map,
+      downloading: Boolean(res.downloading),
+      activeTierId,
+      activeFileName: res.activeFileName ?? null,
+      activeProgress
+    };
   } catch {
-    return {};
+    return {
+      files: {},
+      downloading: false,
+      activeTierId: null,
+      activeFileName: null,
+      activeProgress: null
+    };
   }
 }
 
+export async function listLocalModels(): Promise<Record<string, LocalModelFileInfo>> {
+  const state = await getLocalModelsState();
+  return state.files;
+}
+
 export async function subscribeDownloadProgress(
-  handler: (event: ModelDownloadProgress) => void
+  handler: (event: ModelDownloadProgress) => void,
+  onComplete?: (evt: { tierId?: string; fileName?: string; bytes?: number }) => void,
+  onError?: (evt: { tierId?: string; fileName?: string; error?: string }) => void
 ): Promise<() => void> {
   const plugin = getNativePlugin();
   if (!plugin || typeof plugin.addListener !== "function") {
     return () => undefined;
   }
+  const handles: PluginListenerHandle[] = [];
   try {
-    const handle = await plugin.addListener("downloadProgress", handler);
-    return () => {
-      void handle.remove();
-    };
+    handles.push(
+      await plugin.addListener("downloadProgress", (raw) => {
+        handler(raw as unknown as ModelDownloadProgress);
+      })
+    );
+    if (onComplete) {
+      handles.push(
+        await plugin.addListener("downloadComplete", (raw) => {
+          onComplete(raw as { tierId?: string; fileName?: string; bytes?: number });
+        })
+      );
+    }
+    if (onError) {
+      handles.push(
+        await plugin.addListener("downloadError", (raw) => {
+          onError(raw as { tierId?: string; fileName?: string; error?: string });
+        })
+      );
+    }
   } catch {
-    return () => undefined;
+    // Ignore unsupported event listeners
   }
+  return () => {
+    for (const h of handles) {
+      void h.remove();
+    }
+  };
 }
 
 export async function downloadLocalModel(tier: ModelTierSpec): Promise<LocalModelFileInfo> {

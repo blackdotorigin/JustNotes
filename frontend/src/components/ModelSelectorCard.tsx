@@ -22,8 +22,8 @@ import {
   deleteLocalModel,
   downloadLocalModel,
   getLocalEngineStatus,
+  getLocalModelsState,
   getLocalStorageInfo,
-  listLocalModels,
   subscribeDownloadProgress,
   type LocalEngineStatus,
   type LocalModelFileInfo,
@@ -84,14 +84,23 @@ export const ModelSelectorCard: React.FC<Props> = ({
   const shakeTimerRef = useRef<number | null>(null);
 
   const refreshLocalState = useCallback(async () => {
-    const [status, storage, files] = await Promise.all([
+    const [status, storage, modelsState] = await Promise.all([
       getLocalEngineStatus(),
       getLocalStorageInfo(),
-      listLocalModels()
+      getLocalModelsState()
     ]);
     setEngineStatus(status);
     setStorageInfo(storage);
-    setLocalFiles(files);
+    setLocalFiles(modelsState.files);
+    if (modelsState.downloading && modelsState.activeTierId) {
+      setDownloadingTier(modelsState.activeTierId);
+      if (modelsState.activeProgress) {
+        setProgress(modelsState.activeProgress);
+      }
+    } else if (!modelsState.downloading) {
+      setDownloadingTier(null);
+      setProgress(null);
+    }
   }, []);
 
   useEffect(() => {
@@ -112,10 +121,37 @@ export const ModelSelectorCard: React.FC<Props> = ({
     });
 
     void refreshLocalState();
-    void subscribeDownloadProgress((evt) => {
-      if (!active) return;
-      setProgress(evt);
-    }).then((fn) => {
+    void subscribeDownloadProgress(
+      (evt) => {
+        if (!active) return;
+        setProgress(evt);
+        if (evt.tierId === "small" || evt.tierId === "medium" || evt.tierId === "high") {
+          setDownloadingTier(evt.tierId);
+        }
+      },
+      (doneEvt) => {
+        if (!active) return;
+        setDownloadingTier(null);
+        setProgress(null);
+        if (doneEvt.fileName) {
+          setNotice({
+            kind: "ok",
+            text: `${doneEvt.fileName} downloaded successfully (${formatBytes(doneEvt.bytes ?? 0)}).`
+          });
+        }
+        void refreshLocalState();
+      },
+      (errEvt) => {
+        if (!active) return;
+        setDownloadingTier(null);
+        setProgress(null);
+        setNotice({
+          kind: "err",
+          text: errEvt.error || "Model download failed."
+        });
+        void refreshLocalState();
+      }
+    ).then((fn) => {
       if (active) {
         unsubscribe = fn;
       } else {
