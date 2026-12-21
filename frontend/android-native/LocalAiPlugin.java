@@ -70,8 +70,7 @@ public class LocalAiPlugin extends Plugin {
 
     private boolean isNativeLlamaLoaded() {
         try {
-            Class.forName("com.justnotes.app.LlamaBridge");
-            return true;
+            return LlamaBridge.isAvailable();
         } catch (Throwable ignored) {
             return false;
         }

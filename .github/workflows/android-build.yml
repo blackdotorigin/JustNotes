@@ -20,7 +20,7 @@ jobs:
   build-android:
     name: Build JustNotes Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     defaults:
       run:
@@ -54,7 +54,7 @@ jobs:
             SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
           fi
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
 
       - name: Cache Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -75,7 +75,20 @@ jobs:
             npx cap add android
           fi
 
-      - name: Apply native DeviceRam plugin & manifest patches
+      - name: Cache llama.cpp source (tag b6000)
+        uses: actions/cache@v4
+        with:
+          path: frontend/android/app/src/main/cpp/llama.cpp
+          key: llama-cpp-b6000
+
+      - name: Fetch llama.cpp source (tag b6000)
+        run: |
+          if [ ! -f "android/app/src/main/cpp/llama.cpp/CMakeLists.txt" ]; then
+            mkdir -p android/app/src/main/cpp
+            git clone --depth 1 --branch b6000 https://github.com/ggml-org/llama.cpp.git android/app/src/main/cpp/llama.cpp
+          fi
+
+      - name: Apply native plugins, llama.cpp JNI & manifest patches
         run: node scripts/patch-android.mjs
 
       - name: Sync web assets to Android

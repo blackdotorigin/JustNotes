@@ -23,11 +23,21 @@ if (!fs.existsSync(androidRoot)) {
 
 // 1. Copy native Capacitor plugins into the generated Android project
 fs.mkdirSync(appJavaDir, { recursive: true });
-for (const pluginFile of ["DeviceRamPlugin.java", "LocalAiPlugin.java"]) {
+for (const pluginFile of ["DeviceRamPlugin.java", "LocalAiPlugin.java", "LlamaBridge.java"]) {
   const srcPlugin = path.join(frontendRoot, "android-native", pluginFile);
   const dstPlugin = path.join(appJavaDir, pluginFile);
   fs.copyFileSync(srcPlugin, dstPlugin);
   console.log(`Copied ${pluginFile} ->`, dstPlugin);
+}
+
+// 1b. Copy C++ JNI llama.cpp bridge files (compiled automatically when llama.cpp source is present)
+const appCppDir = path.join(androidRoot, "app", "src", "main", "cpp");
+fs.mkdirSync(appCppDir, { recursive: true });
+for (const cppFile of ["CMakeLists.txt", "llama_jni.cpp"]) {
+  const srcCpp = path.join(frontendRoot, "android-native", "cpp", cppFile);
+  const dstCpp = path.join(appCppDir, cppFile);
+  fs.copyFileSync(srcCpp, dstCpp);
+  console.log(`Copied cpp/${cppFile} ->`, dstCpp);
 }
 
 // 2. Register native plugins inside MainActivity.java (Capacitor 6)
@@ -103,4 +113,41 @@ if (fs.existsSync(manifestPath)) {
   }
 } else {
   console.warn("Warning: AndroidManifest.xml not found at", manifestPath);
+}
+
+// 4. Enable CMake NDK build in app/build.gradle ONLY when llama.cpp source is present
+const appGradlePath = path.join(androidRoot, "app", "build.gradle");
+const llamaCmake = path.join(appCppDir, "llama.cpp", "CMakeLists.txt");
+if (fs.existsSync(appGradlePath) && fs.existsSync(llamaCmake)) {
+  let gradle = fs.readFileSync(appGradlePath, "utf8");
+  if (!gradle.includes("src/main/cpp/CMakeLists.txt")) {
+    const cmakeBlock = `
+    externalNativeBuild {
+        cmake {
+            path file("src/main/cpp/CMakeLists.txt")
+            version "3.22.1"
+        }
+    }
+    ndkVersion "26.1.10909125"
+`;
+    const ndkBlock = `
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags "-std=c++17 -O3"
+                arguments "-DANDROID_STL=c++_shared"
+            }
+        }
+`;
+    gradle = gradle.replace(/defaultConfig\s*\{/, (m) => `${m}${ndkBlock}`);
+    gradle = gradle.replace(/android\s*\{/, (m) => `${m}${cmakeBlock}`);
+    fs.writeFileSync(appGradlePath, gradle, "utf8");
+    console.log("Patched app/build.gradle to compile native llama.cpp (arm64-v8a).");
+  } else {
+    console.log("app/build.gradle already configured for native llama.cpp.");
+  }
+} else {
+  console.log("Skipped CMake patch (llama.cpp source not present).");
 }
