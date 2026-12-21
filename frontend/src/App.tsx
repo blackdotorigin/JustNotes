@@ -5,6 +5,7 @@ import {
   FileText,
   Loader2,
   LogOut,
+  MessageSquare,
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
@@ -44,6 +45,7 @@ import { AdminModal } from "./components/AdminModal";
 import { AiSettingsModal } from "./components/AiSettingsModal";
 import { AuthPage } from "./components/AuthPage";
 import { CalendarView } from "./components/CalendarView";
+import { ChatWithAiModal } from "./components/ChatWithAiModal";
 import { DocumentView } from "./components/DocumentView";
 import { ImportModal } from "./components/ImportModal";
 import { getModelTierById, readSavedModelTier, type ModelTierId } from "./lib/modelTiers";
@@ -137,6 +139,7 @@ export const App: React.FC = () => {
   const [importOpen, setImportOpen] = useState(false);
   const [importTab, setImportTab] = useState<"youtube" | "upload">("upload");
   const [aiOpen, setAiOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
   const [aiSettings, setAiSettings] = useState<AiSettings | null>(null);
   const [modelTier, setModelTier] = useState<ModelTierId>(() => readSavedModelTier() ?? "medium");
   const [submitting, setSubmitting] = useState(false);
@@ -173,6 +176,7 @@ export const App: React.FC = () => {
     setAiSettings(null);
     setImportOpen(false);
     setAiOpen(false);
+    setChatOpen(false);
     setAdminOpen(false);
     setSearch("");
     setError(null);
@@ -607,6 +611,17 @@ export const App: React.FC = () => {
               {getModelTierById(modelTier).label}
             </span>
           </button>
+          <button
+            type="button"
+            className="sidebar-action-btn"
+            onClick={() => {
+              setChatOpen(true);
+              closeMobileSidebar();
+            }}
+          >
+            <MessageSquare size={15} />
+            <span className="sidebar-action-label">Chat with AI</span>
+          </button>
         </div>
 
         <div className="sidebar-scroll">
@@ -932,6 +947,15 @@ export const App: React.FC = () => {
           onClose={() => setAiOpen(false)}
           onSaved={(saved) => setAiSettings(saved)}
           onModelTierChange={(tier) => setModelTier(tier)}
+        />
+      )}
+
+      {chatOpen && (
+        <ChatWithAiModal
+          modelTier={modelTier}
+          activePack={selectedPack}
+          onClose={() => setChatOpen(false)}
+          onOpenAiSettings={() => setAiOpen(true)}
         />
       )}
 
