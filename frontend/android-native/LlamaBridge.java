@@ -31,6 +31,15 @@ public final class LlamaBridge {
         return LOAD_ERROR;
     }
 
+    /**
+     * Returns floor(75% of logical CPU cores), clamped to at least 1.
+     * Examples: 1 -> 1, 2 -> 1, 3 -> 2, 4 -> 3, 6 -> 4, 8 -> 6.
+     */
+    public static int getRecommendedThreads() {
+        int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
+        return Math.max(1, (cores * 3) / 4);
+    }
+
     public static String generate(
         String modelPath,
         String systemPrompt,
@@ -43,7 +52,7 @@ public final class LlamaBridge {
                 "Native llama.cpp library failed to load: " + (LOAD_ERROR != null ? LOAD_ERROR : "unsupported ABI")
             );
         }
-        int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
+        int threads = getRecommendedThreads();
         return nativeGenerate(modelPath, systemPrompt, userPrompt, maxTokens, contextSize, threads);
     }
 

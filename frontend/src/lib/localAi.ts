@@ -24,6 +24,8 @@ export interface LocalEngineStatus {
   inferenceAvailable: boolean;
   engineName: string;
   reason: string;
+  cpuCores?: number;
+  recommendedThreads?: number;
 }
 
 export interface ModelDownloadProgress {
@@ -53,6 +55,8 @@ interface NativeLocalAiPlugin {
     inferenceAvailable: boolean;
     engineName: string;
     reason: string;
+    cpuCores?: number;
+    recommendedThreads?: number;
   }>;
   listModels: () => Promise<{
     modelsDir: string;
@@ -144,7 +148,10 @@ export async function getLocalEngineStatus(): Promise<LocalEngineStatus> {
       nativePluginAvailable: true,
       inferenceAvailable: Boolean(status.inferenceAvailable),
       engineName: status.engineName || "unknown",
-      reason: status.reason || ""
+      reason: status.reason || "",
+      cpuCores: typeof status.cpuCores === "number" ? status.cpuCores : undefined,
+      recommendedThreads:
+        typeof status.recommendedThreads === "number" ? status.recommendedThreads : undefined
     };
   } catch (err) {
     return {

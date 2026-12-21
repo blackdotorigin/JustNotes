@@ -33,7 +33,8 @@ public class LocalAiPlugin extends Plugin {
     private static final int MAX_REDIRECTS = 5;
     private static final long MIN_VALID_MODEL_BYTES = 1024L * 1024L; // 1 MB sanity floor
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService inferenceExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
     private volatile boolean downloading = false;
     private volatile String activeTierId = "";
@@ -112,13 +113,17 @@ public class LocalAiPlugin extends Plugin {
     @PluginMethod
     public void getEngineStatus(PluginCall call) {
         boolean ready = isNativeLlamaLoaded();
+        int cpuCores = Math.max(1, Runtime.getRuntime().availableProcessors());
+        int recommendedThreads = Math.max(1, (cpuCores * 3) / 4);
         JSObject res = new JSObject();
         res.put("inferenceAvailable", ready);
         res.put("engineName", ready ? "llama.cpp (Android native)" : "none");
+        res.put("cpuCores", cpuCores);
+        res.put("recommendedThreads", recommendedThreads);
         res.put(
             "reason",
             ready
-                ? "Offline inference runtime ready."
+                ? "Offline inference runtime ready (" + recommendedThreads + "/" + cpuCores + " CPU threads)."
                 : "Model download & storage work offline. Native llama.cpp JNI runtime is not bundled in this APK build yet — Connect a Cloud API or local Ollama/llama-server to run cleanup."
         );
         call.resolve(res);
@@ -246,7 +251,7 @@ public class LocalAiPlugin extends Plugin {
         activePercent = expectedBytes > 0 ? Math.min(100.0, Math.round((existingPart * 1000.0) / expectedBytes) / 10.0) : 0.0;
         activeSpeedBps = 0L;
 
-        executor.execute(() -> {
+        downloadExecutor.execute(() -> {
             HttpURLConnection conn = null;
             InputStream in = null;
             FileOutputStream out = null;
@@ -428,7 +433,7 @@ public class LocalAiPlugin extends Plugin {
             return;
         }
 
-        executor.execute(() -> {
+        inferenceExecutor.execute(() -> {
             try {
                 Class<?> bridge = Class.forName("com.justnotes.app.LlamaBridge");
                 Method generate = bridge.getMethod(

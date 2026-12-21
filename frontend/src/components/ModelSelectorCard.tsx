@@ -355,7 +355,9 @@ export const ModelSelectorCard: React.FC<Props> = ({
             <HardDrive size={12} /> App storage: <strong>{formatBytes(storageInfo.freeBytes)}</strong> free
           </span>
           <span className="model-storage-path" title={storageInfo.modelsDir}>
-            Dynamic sandbox (`justnotes/models`)
+            {engineStatus?.recommendedThreads && engineStatus?.cpuCores
+              ? `${engineStatus.recommendedThreads}/${engineStatus.cpuCores} threads (75%)`
+              : "Dynamic sandbox (justnotes/models)"}
           </span>
         </div>
       )}

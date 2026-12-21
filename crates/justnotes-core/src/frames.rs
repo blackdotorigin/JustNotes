@@ -27,8 +27,8 @@ pub fn global_ffmpeg_semaphore() -> Arc<Semaphore> {
             let max = std::env::var("JUSTNOTES_FFMPEG_CONCURRENCY")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| n >= 1 && n <= 32)
-                .unwrap_or(4);
+                .filter(|&n| n >= 1 && n <= 64)
+                .unwrap_or_else(crate::recommended_threads);
             Arc::new(Semaphore::new(max))
         })
         .clone()
@@ -230,7 +230,7 @@ pub async fn extract_candidate_frames(
             let ts_arg = format!("{ts:.3}");
             let output = Command::new("ffmpeg")
                 .kill_on_drop(true)
-                .args(["-hide_banner", "-loglevel", "error", "-ss", &ts_arg, "-i"])
+                .args(["-hide_banner", "-loglevel", "error", "-threads", "1", "-ss", &ts_arg, "-i"])
                 .arg(&vpath)
                 .args(["-frames:v", "1", "-vf", "scale=1280:-2", "-y"])
                 .arg(&out_path)
@@ -327,9 +327,10 @@ async fn decode_lowres_stream(
          [lowres_in]fps=2,scale=320:180,format=gray[lowres];\
          [scene_in]scale=320:-2,select='gt(scene,{scene_threshold:.2})',showinfo[scene]"
     );
+    let decode_threads = crate::recommended_threads().to_string();
     let mut child = Command::new("ffmpeg")
         .kill_on_drop(true)
-        .args(["-hide_banner", "-loglevel", "info", "-i"])
+        .args(["-hide_banner", "-loglevel", "info", "-threads", &decode_threads, "-i"])
         .arg(video_path)
         .args([
             "-filter_complex",
@@ -761,7 +762,7 @@ fn estimate_bg_luma(img: &GrayImage, w: u32, eval_h: u32) -> u8 {
     ((best_bin as u8) << 3).saturating_add(4)
 }
 
-/// Runs OCR (dual-PSM TSV with concurrency 8) and classifies the selected HD frames,
+/// Runs OCR (dual-PSM TSV using `floor(75% CPU cores)`) and classifies the selected HD frames,
 /// keeping the most complete frame when two frames share identical OCR text.
 pub async fn select_and_classify_frames(
     candidates: Vec<CandidateFrame>,
@@ -787,7 +788,7 @@ pub async fn select_and_classify_frame_stream(
 ) -> Result<Vec<FrameInfo>> {
     std::fs::create_dir_all(images_dir).context("Failed to create images directory")?;
 
-    let sem = Arc::new(Semaphore::new(8));
+    let sem = Arc::new(Semaphore::new(crate::recommended_threads()));
     let mut analyzed = Vec::new();
     let mut tasks = JoinSet::new();
 

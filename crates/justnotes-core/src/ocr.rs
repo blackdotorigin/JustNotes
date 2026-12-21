@@ -17,8 +17,8 @@ pub fn global_tesseract_semaphore() -> Arc<Semaphore> {
             let max = std::env::var("JUSTNOTES_TESSERACT_CONCURRENCY")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| n >= 1 && n <= 32)
-                .unwrap_or(4);
+                .filter(|&n| n >= 1 && n <= 64)
+                .unwrap_or_else(crate::recommended_threads);
             Arc::new(Semaphore::new(max))
         })
         .clone()

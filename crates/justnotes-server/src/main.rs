@@ -250,8 +250,8 @@ async fn main() -> anyhow::Result<()> {
     let max_jobs = std::env::var("JUSTNOTES_MAX_CONCURRENT_JOBS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n >= 1 && n <= 16)
-        .unwrap_or(2);
+        .filter(|&n| n >= 1 && n <= 64)
+        .unwrap_or_else(justnotes_core::recommended_threads);
 
     let database_url = std::env::var("DATABASE_URL")
         .ok()

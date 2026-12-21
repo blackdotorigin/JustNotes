@@ -4,6 +4,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "llama.h"
 
@@ -106,7 +107,9 @@ Java_com_justnotes_app_LlamaBridge_nativeGenerate(
 
     const int32_t n_ctx = std::max<int32_t>(1024, std::min<int32_t>(8192, j_context_size));
     const int32_t max_new = std::max<int32_t>(64, std::min<int32_t>(2048, j_max_tokens));
-    const int32_t n_threads = std::max<int32_t>(1, std::min<int32_t>(6, j_n_threads));
+    const uint32_t hw_cores = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+    const int32_t fallback_threads = std::max<int32_t>(1, static_cast<int32_t>((hw_cores * 3) / 4));
+    const int32_t n_threads = j_n_threads > 0 ? j_n_threads : fallback_threads;
     const int32_t n_batch = 512;
 
     LOGI("Loading model=%s ctx=%d max_tokens=%d threads=%d", model_path.c_str(), n_ctx, max_new, n_threads);
