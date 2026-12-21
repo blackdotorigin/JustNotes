@@ -128,6 +128,14 @@ if (fs.existsSync(manifestPath)) {
     changed = true;
   }
 
+  if (!manifest.includes("android.permission.WAKE_LOCK")) {
+    manifest = manifest.replace(
+      "</manifest>",
+      '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n</manifest>'
+    );
+    changed = true;
+  }
+
   for (const [attribute, value] of [
     ["android:icon", "@mipmap/ic_launcher"],
     ["android:roundIcon", "@mipmap/ic_launcher_round"]

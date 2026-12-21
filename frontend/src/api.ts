@@ -92,13 +92,149 @@ export function apiUrl(path: string): string {
   return `${base}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
-function isCrossOriginUrl(url: string): boolean {
+export function isCrossOriginUrl(url: string): boolean {
   if (!/^https?:\/\//i.test(url)) return false;
   try {
     return new URL(url).origin !== window.location.origin;
   } catch {
     return true;
   }
+}
+
+function encodeRelativeAssetPath(relPath: string): string {
+  return relPath
+    .split("/")
+    .filter((seg) => seg.length > 0 && seg !== ".")
+    .map((seg) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(seg));
+      } catch {
+        return encodeURIComponent(seg);
+      }
+    })
+    .join("/");
+}
+
+/**
+ * Resolves a study-pack image path (e.g. `images/00-00-19.png`, `./images/...`,
+ * `/assets/{id}/images/...`, or an absolute URL) into a valid API URL for both
+ * web and mobile (Capacitor) shells.
+ */
+export function resolvePackAssetUrl(
+  src: string,
+  videoId?: string,
+  isCustomNote?: boolean
+): string {
+  const trimmed = src.trim();
+  if (!trimmed) return "";
+  if (
+    /^(?:https?:|data:|blob:)/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+
+  let normalized = trimmed.replace(/\\/g, "/");
+  while (normalized.startsWith("./")) {
+    normalized = normalized.slice(2);
+  }
+
+  if (normalized.startsWith("/assets/")) {
+    return apiUrl(normalized);
+  }
+  if (normalized.startsWith("/")) {
+    return normalized;
+  }
+  if (normalized.startsWith("assets/")) {
+    return apiUrl(`/${normalized}`);
+  }
+
+  const encodedPath = encodeRelativeAssetPath(normalized);
+  if (!encodedPath) return "";
+  if (videoId && !isCustomNote) {
+    return apiUrl(`/assets/${encodeURIComponent(videoId)}/${encodedPath}`);
+  }
+  return apiUrl(`/assets/${encodedPath}`);
+}
+
+/**
+ * Returns true when an asset URL targets our backend API cross-origin (e.g. the
+ * Android APK talking to Render with Bearer auth instead of cookies).
+ * Only those requests should attach `Authorization: Bearer <token>`.
+ */
+export function needsAuthAssetFetch(url: string): boolean {
+  if (!url || url.startsWith("blob:") || url.startsWith("data:")) return false;
+  const base = getApiBaseUrl();
+  if (!base) return false;
+  try {
+    const targetOrigin = new URL(url, window.location.origin).origin;
+    const apiOrigin = new URL(base).origin;
+    return targetOrigin === apiOrigin && targetOrigin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+const packAssetUrlCache = new Map<string, string>();
+const packAssetInflight = new Map<string, Promise<string>>();
+
+export function getCachedPackAssetUrl(url: string): string | null {
+  return packAssetUrlCache.get(url) ?? null;
+}
+
+export function clearPackAssetCache(): void {
+  for (const objectUrl of packAssetUrlCache.values()) {
+    try {
+      URL.revokeObjectURL(objectUrl);
+    } catch {
+      // Ignore revoke errors
+    }
+  }
+  packAssetUrlCache.clear();
+  packAssetInflight.clear();
+}
+
+/**
+ * Fetches an authenticated study-pack asset (image) using Bearer headers when
+ * running cross-origin (mobile app), caches the resulting `blob:` URL, and
+ * deduplicates concurrent fetches.
+ */
+export function loadPackAssetUrl(url: string): Promise<string> {
+  if (!needsAuthAssetFetch(url)) {
+    return Promise.resolve(url);
+  }
+  const cached = packAssetUrlCache.get(url);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+  const inflight = packAssetInflight.get(url);
+  if (inflight) {
+    return inflight;
+  }
+
+  const promise = fetch(url, {
+    credentials: "omit",
+    headers: authHeaders()
+  })
+    .then(async (res) => {
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        if (res.status === 401) {
+          setAuthToken(null);
+          unauthorizedHandler?.();
+        }
+        throw new HttpError(res.status, parseErrorText(text, res.status));
+      }
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      packAssetUrlCache.set(url, objectUrl);
+      return objectUrl;
+    })
+    .finally(() => {
+      packAssetInflight.delete(url);
+    });
+
+  packAssetInflight.set(url, promise);
+  return promise;
 }
 
 export function setUnauthorizedHandler(fn: (() => void) | null): void {

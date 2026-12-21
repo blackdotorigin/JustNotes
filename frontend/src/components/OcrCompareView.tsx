@@ -1,6 +1,7 @@
 import React from "react";
 import { Sparkles } from "lucide-react";
-import { apiUrl } from "../api";
+import { resolvePackAssetUrl } from "../api";
+import { PackAssetImage } from "./MarkdownRenderer";
 import type { FrameInfo } from "../types";
 
 interface Props {
@@ -43,12 +44,10 @@ export const OcrCompareView: React.FC<Props> = ({ videoId, frames }) => {
             <span style={{ color: "var(--ok)", fontWeight: 600 }}>AI Cleaned</span>
           </div>
           <div style={{ padding: 12, borderBottom: "1px solid var(--border)" }}>
-            <img
-              src={apiUrl(`/assets/${encodeURIComponent(videoId)}/${f.rel_path}`)}
+            <PackAssetImage
+              src={resolvePackAssetUrl(f.rel_path, videoId, false)}
               alt={f.filename}
               style={{ maxWidth: "100%", maxHeight: 280, borderRadius: 6, display: "block" }}
-              loading="lazy"
-              decoding="async"
             />
           </div>
           <div className="split-grid" style={{ padding: 12, gap: 12 }}>

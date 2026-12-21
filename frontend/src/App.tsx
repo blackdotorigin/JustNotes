@@ -22,6 +22,7 @@ import {
   Youtube
 } from "lucide-react";
 import {
+  clearPackAssetCache,
   createJob,
   createNote,
   cancelJob,
@@ -182,6 +183,7 @@ export const App: React.FC = () => {
     setAdminOpen(false);
     setSearch("");
     setError(null);
+    clearPackAssetCache();
     void clearLocalStore();
   }, []);
 
@@ -851,6 +853,8 @@ export const App: React.FC = () => {
             aiSettings &&
               (aiSettings.has_api_key || aiSettings.is_local || aiSettings.using_internal_ai)
           )}
+          localModelTier={modelTier}
+          aiModalOpen={aiOpen}
           sidebarOpen={sidebarOpen}
           onOpenSidebar={() => setSidebarOpen(true)}
           onOpenAiSettings={() => setAiOpen(true)}

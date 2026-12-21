@@ -134,6 +134,7 @@ struct UpdatePackRequest {
     section: Option<String>,
     content: String,
     title: Option<String>,
+    status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2826,6 +2827,10 @@ async fn update_pack(
                     None
                 }
             });
+        let safe_status = req
+            .status
+            .as_deref()
+            .filter(|s| matches!(*s, "ai_enhanced" | "completed"));
         return match db
             .update_pack_section_for_owner(
                 user.id,
@@ -2834,6 +2839,7 @@ async fn update_pack(
                 &req.content,
                 title_opt.as_deref(),
                 file_path.as_deref(),
+                safe_status,
             )
             .await
         {

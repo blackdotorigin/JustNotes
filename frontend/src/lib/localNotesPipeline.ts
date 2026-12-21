@@ -1,7 +1,9 @@
 import {
+  clearActiveLocalGenMarker,
   generateWithNativeLocalModel,
   getLocalEngineStatus,
-  listLocalModels
+  listLocalModels,
+  saveActiveLocalGenMarker
 } from "./localAi";
 import { getModelTierById, type ModelTierId } from "./modelTiers";
 import type { CleanOcrStats, PackDetail } from "../types";
@@ -23,7 +25,7 @@ Rules:
 4. Keep Mermaid diagrams valid (quote node labels containing parentheses/brackets).
 5. Output ONLY raw JSON.`;
 
-const MAX_LOCAL_INPUT_CHARS = 18_000;
+// Default prompt cap for mobile CPU/RAM (actual cap scales per model tier).
 
 function formatTs(secs: number): string {
   const s = Math.max(0, Math.floor(secs));
@@ -32,7 +34,10 @@ function formatTs(secs: number): string {
   return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
-export function buildLocalPackPrompt(pack: PackDetail): {
+export function buildLocalPackPrompt(
+  pack: PackDetail,
+  maxInputChars = 8_000
+): {
   userPrompt: string;
   charsBefore: number;
   framesUsed: number;
@@ -75,11 +80,28 @@ export function buildLocalPackPrompt(pack: PackDetail): {
   }
 
   let userPrompt = parts.join("\n");
-  if (userPrompt.length > MAX_LOCAL_INPUT_CHARS) {
-    userPrompt = userPrompt.slice(0, MAX_LOCAL_INPUT_CHARS) + "\n...[truncated for mobile context]";
+  if (userPrompt.length > maxInputChars) {
+    userPrompt = userPrompt.slice(0, maxInputChars) + "\n...[truncated for mobile context]";
   }
 
   return { userPrompt, charsBefore, framesUsed, framesSkipped };
+}
+
+function unescapeJsonStringFragment(raw: string): string {
+  return raw
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\r")
+    .replace(/\\t/g, "\t")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\");
+}
+
+function extractStringFieldFallback(text: string, key: string): string | undefined {
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)(?:"|$)`);
+  const match = text.match(re);
+  if (!match || !match[1]) return undefined;
+  const decoded = unescapeJsonStringFragment(match[1]).trim();
+  return decoded || undefined;
 }
 
 function parseJsonPackOutput(raw: string): {
@@ -90,23 +112,87 @@ function parseJsonPackOutput(raw: string): {
   let text = raw.trim();
   // Strip <think>...</think> blocks if any model emitted them
   text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  if (!text) {
+    throw new Error("Local model returned an empty response.");
+  }
+
   // Strip ```json ... ``` fences
   const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence && fence[1]) {
-    text = fence[1].trim();
-  }
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
+  const candidate = fence && fence[1] ? fence[1].trim() : text;
+
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
   if (start >= 0 && end > start) {
-    text = text.slice(start, end + 1);
+    try {
+      const parsed = JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+      return {
+        notes_md: typeof parsed.notes_md === "string" ? parsed.notes_md : undefined,
+        code_snippets_md:
+          typeof parsed.code_snippets_md === "string" ? parsed.code_snippets_md : undefined,
+        diagrams_md: typeof parsed.diagrams_md === "string" ? parsed.diagrams_md : undefined
+      };
+    } catch {
+      // Fall through to partial recovery below so long mobile generations are not lost.
+    }
   }
-  const parsed = JSON.parse(text) as Record<string, unknown>;
-  return {
-    notes_md: typeof parsed.notes_md === "string" ? parsed.notes_md : undefined,
-    code_snippets_md:
-      typeof parsed.code_snippets_md === "string" ? parsed.code_snippets_md : undefined,
-    diagrams_md: typeof parsed.diagrams_md === "string" ? parsed.diagrams_md : undefined
+
+  const notesFallback = extractStringFieldFallback(candidate, "notes_md");
+  const codeFallback = extractStringFieldFallback(candidate, "code_snippets_md");
+  const diagramsFallback = extractStringFieldFallback(candidate, "diagrams_md");
+  if (notesFallback || codeFallback || diagramsFallback) {
+    return {
+      notes_md: notesFallback,
+      code_snippets_md: codeFallback,
+      diagrams_md: diagramsFallback
+    };
+  }
+
+  // Last resort: if the model emitted plain Markdown instead of JSON, keep it as notes_md.
+  if (!candidate.startsWith("{")) {
+    return { notes_md: candidate };
+  }
+
+  throw new Error("Could not parse local model output into notes JSON.");
+}
+
+export function applyLocalGeneratedTextToPack(
+  pack: PackDetail,
+  rawText: string,
+  modelUsed: string,
+  meta?: { charsBefore?: number; framesUsed?: number; framesSkipped?: number }
+): { pack: PackDetail; stats: CleanOcrStats } {
+  const parsed = parseJsonPackOutput(rawText);
+  const notesMd = parsed.notes_md?.trim() ? parsed.notes_md : pack.notes_md;
+  const codeMd = parsed.code_snippets_md?.trim()
+    ? parsed.code_snippets_md
+    : pack.code_snippets_md;
+  const diagramsMd = parsed.diagrams_md?.trim() ? parsed.diagrams_md : pack.diagrams_md;
+
+  const updated: PackDetail = {
+    ...pack,
+    metadata: {
+      ...pack.metadata,
+      status: "ai_enhanced"
+    },
+    notes_md: notesMd,
+    code_snippets_md: codeMd,
+    diagrams_md: diagramsMd
   };
+
+  const charsAfter = notesMd.length + codeMd.length + diagramsMd.length;
+  const stats: CleanOcrStats = {
+    frames_processed: meta?.framesUsed ?? pack.frames.length,
+    frames_cleaned: meta?.framesUsed ?? pack.frames.length,
+    frames_failed: 0,
+    frames_skipped_unchanged: meta?.framesSkipped ?? 0,
+    batches_sent: 1,
+    chars_before: meta?.charsBefore ?? pack.notes_md.length,
+    chars_after: charsAfter,
+    model_used: modelUsed,
+    notes_enhanced: true
+  };
+
+  return { pack: updated, stats };
 }
 
 export async function canRunLocalInferenceForTier(tierId: ModelTierId): Promise<boolean> {
@@ -122,41 +208,44 @@ export async function cleanPackWithLocalAi(
   pack: PackDetail,
   tierId: ModelTierId
 ): Promise<{ pack: PackDetail; stats: CleanOcrStats }> {
-  const { userPrompt, charsBefore, framesUsed, framesSkipped } = buildLocalPackPrompt(pack);
-  const { text, modelUsed } = await generateWithNativeLocalModel({
+  const tier = getModelTierById(tierId);
+  const maxInputChars = tierId === "small" ? 5_000 : tierId === "medium" ? 8_000 : 10_000;
+  const maxTokens = tierId === "small" ? 1024 : tierId === "medium" ? 1280 : 1536;
+  const contextSize = tierId === "small" ? 2048 : tierId === "medium" ? 3072 : 4096;
+  const { userPrompt, charsBefore, framesUsed, framesSkipped } = buildLocalPackPrompt(
+    pack,
+    maxInputChars
+  );
+
+  saveActiveLocalGenMarker({
+    packId: pack.metadata.video_id,
     tierId,
-    systemPrompt: LOCAL_ONE_SHOT_SYSTEM_PROMPT,
-    userPrompt,
-    maxTokens: 1536,
-    contextSize: tierId === "small" ? 3072 : 4096
+    modelName: `${tier.modelName} (local)`,
+    startedAtMs: Date.now(),
+    charsBefore,
+    framesUsed,
+    framesSkipped
   });
 
-  const parsed = parseJsonPackOutput(text);
-  const notesMd = parsed.notes_md?.trim() ? parsed.notes_md : pack.notes_md;
-  const codeMd = parsed.code_snippets_md?.trim()
-    ? parsed.code_snippets_md
-    : pack.code_snippets_md;
-  const diagramsMd = parsed.diagrams_md?.trim() ? parsed.diagrams_md : pack.diagrams_md;
+  try {
+    const { text, modelUsed } = await generateWithNativeLocalModel({
+      tierId,
+      systemPrompt: LOCAL_ONE_SHOT_SYSTEM_PROMPT,
+      userPrompt,
+      maxTokens,
+      contextSize,
+      packId: pack.metadata.video_id
+    });
 
-  const updated: PackDetail = {
-    ...pack,
-    notes_md: notesMd,
-    code_snippets_md: codeMd,
-    diagrams_md: diagramsMd
-  };
-
-  const charsAfter = notesMd.length + codeMd.length + diagramsMd.length;
-  const stats: CleanOcrStats = {
-    frames_processed: framesUsed,
-    frames_cleaned: framesUsed,
-    frames_failed: 0,
-    frames_skipped_unchanged: framesSkipped,
-    batches_sent: 1,
-    chars_before: charsBefore,
-    chars_after: charsAfter,
-    model_used: modelUsed,
-    notes_enhanced: true
-  };
-
-  return { pack: updated, stats };
+    const result = applyLocalGeneratedTextToPack(pack, text, modelUsed, {
+      charsBefore,
+      framesUsed,
+      framesSkipped
+    });
+    clearActiveLocalGenMarker();
+    return result;
+  } catch (err) {
+    clearActiveLocalGenMarker();
+    throw err;
+  }
 }

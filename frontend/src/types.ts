@@ -164,6 +164,7 @@ export interface UpdatePackPayload {
   section?: DocSection;
   content: string;
   title?: string;
+  status?: string;
 }
 
 export type UploadPhase =

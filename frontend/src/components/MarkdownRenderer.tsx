@@ -2,7 +2,13 @@ import React, { useMemo, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, FileText, Film, Info, Lightbulb, Maximize2, Minimize2, Plus, Table2, X } from "lucide-react";
-import { apiUrl, fetchNoteAttachment } from "../api";
+import {
+  fetchNoteAttachment,
+  getCachedPackAssetUrl,
+  loadPackAssetUrl,
+  needsAuthAssetFetch,
+  resolvePackAssetUrl
+} from "../api";
 import { bindSessionMedia, getCachedLocalMedia, loadLocalMedia } from "../lib/localMediaStore";
 import type { PackSummary } from "../types";
 import { AudioPlayerCard } from "./AudioPlayerCard";
@@ -82,6 +88,64 @@ function parseAttachmentTarget(target: string): AttachmentTarget | null {
 function isAudioAttachment(filename: string): boolean {
   return /\.(m4a|mp4|mp3|wav|ogg|oga|webm|aac)$/i.test(filename);
 }
+
+export const PackAssetImage: React.FC<{
+  src: string;
+  alt: string;
+  className?: string;
+  style?: React.CSSProperties;
+  onOpen?: (src: string) => void;
+}> = ({ src, alt, className = "md-embedded-img", style, onOpen }) => {
+  const requiresAuthFetch = needsAuthAssetFetch(src);
+  const initialSrc = requiresAuthFetch ? getCachedPackAssetUrl(src) ?? "" : src;
+  const [resolvedSrc, setResolvedSrc] = useState(initialSrc);
+  const [error, setError] = useState("");
+
+  React.useEffect(() => {
+    if (!requiresAuthFetch) {
+      setResolvedSrc(src);
+      setError("");
+      return;
+    }
+    const cached = getCachedPackAssetUrl(src);
+    if (cached) {
+      setResolvedSrc(cached);
+      setError("");
+      return;
+    }
+    let active = true;
+    setResolvedSrc("");
+    setError("");
+    loadPackAssetUrl(src)
+      .then((objectUrl) => {
+        if (active) setResolvedSrc(objectUrl);
+      })
+      .catch((reason: unknown) => {
+        if (active) {
+          setError(reason instanceof Error ? reason.message : "Image could not be loaded.");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [src, requiresAuthFetch]);
+
+  if (error) return <span className="md-attachment-error">{error}</span>;
+  if (!resolvedSrc) return <span className="md-media-skeleton" aria-label="Loading image" />;
+  return (
+    <span className="md-image-wrap">
+      <img
+        className={className}
+        style={style}
+        src={resolvedSrc}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        onClick={onOpen ? () => onOpen(resolvedSrc) : undefined}
+      />
+    </span>
+  );
+};
 
 const NoteAttachmentImage: React.FC<{
   videoId: string;
@@ -934,25 +998,16 @@ export const MarkdownRenderer: React.FC<Props> = ({
             />
           );
         }
-        const resolved = !src
-          ? src
-          : src.startsWith("http://") || src.startsWith("https://") || src.startsWith("/")
-            ? src
-            : currentVideoId && !isCustomNoteRef.current
-              ? apiUrl(`/assets/${encodeURIComponent(currentVideoId)}/${src}`)
-              : apiUrl(`/assets/${src}`);
+        const resolved = src
+          ? resolvePackAssetUrl(src, currentVideoId, isCustomNoteRef.current)
+          : "";
         if (!resolved) return null;
         return (
-          <span className="md-image-wrap">
-            <img
-              className="md-embedded-img"
-              src={resolved}
-              alt={alt ?? ""}
-              loading="lazy"
-              decoding="async"
-              onClick={() => setLightboxSrc(resolved)}
-            />
-          </span>
+          <PackAssetImage
+            src={resolved}
+            alt={alt ?? ""}
+            onOpen={setLightboxSrc}
+          />
         );
       },
       a: ({ href, children }) => {

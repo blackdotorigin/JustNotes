@@ -864,6 +864,7 @@ impl Database {
         content: &str,
         new_title: Option<&str>,
         file_path: Option<&str>,
+        new_status: Option<&str>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let col = match section {
@@ -907,6 +908,17 @@ impl Database {
             .bind(video_id)
             .bind(owner_id)
             .bind(title)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(status) = new_status.filter(|s| matches!(*s, "ai_enhanced" | "completed")) {
+            sqlx::query(
+                "UPDATE packs SET status = $3, metadata_json = jsonb_set(metadata_json, '{status}', to_jsonb($3::text)), updated_at = now() WHERE video_id = $1 AND owner_id = $2",
+            )
+            .bind(video_id)
+            .bind(owner_id)
+            .bind(status)
             .execute(&mut *tx)
             .await?;
         }

@@ -49,6 +49,69 @@ export interface LocalModelsState {
   activeProgress: ModelDownloadProgress | null;
 }
 
+export interface LocalGenerationState {
+  generating: boolean;
+  status: "idle" | "running" | "completed" | "error" | "cancelled";
+  packId: string;
+  tierId: string;
+  modelName: string;
+  phase: string;
+  tokensGenerated: number;
+  maxTokens: number;
+  startedAtMs: number;
+  finishedAtMs: number;
+  error: string;
+  resultText: string;
+}
+
+const ACTIVE_LOCAL_GEN_KEY = "justnotes-active-local-gen-v1";
+
+export interface SavedLocalGenMarker {
+  packId: string;
+  tierId: ModelTierId;
+  modelName: string;
+  startedAtMs: number;
+  charsBefore: number;
+  framesUsed: number;
+  framesSkipped: number;
+}
+
+export function saveActiveLocalGenMarker(marker: SavedLocalGenMarker): void {
+  try {
+    window.localStorage.setItem(ACTIVE_LOCAL_GEN_KEY, JSON.stringify(marker));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readActiveLocalGenMarker(): SavedLocalGenMarker | null {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_LOCAL_GEN_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedLocalGenMarker>;
+    if (!parsed.packId || !parsed.tierId) return null;
+    return {
+      packId: parsed.packId,
+      tierId: parsed.tierId,
+      modelName: parsed.modelName ?? "",
+      startedAtMs: typeof parsed.startedAtMs === "number" ? parsed.startedAtMs : 0,
+      charsBefore: typeof parsed.charsBefore === "number" ? parsed.charsBefore : 0,
+      framesUsed: typeof parsed.framesUsed === "number" ? parsed.framesUsed : 0,
+      framesSkipped: typeof parsed.framesSkipped === "number" ? parsed.framesSkipped : 0
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearActiveLocalGenMarker(): void {
+  try {
+    window.localStorage.removeItem(ACTIVE_LOCAL_GEN_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 interface NativeLocalAiPlugin {
   getStorageInfo: () => Promise<LocalStorageInfo>;
   getEngineStatus: () => Promise<{
@@ -89,9 +152,21 @@ interface NativeLocalAiPlugin {
     userPrompt: string;
     maxTokens?: number;
     contextSize?: number;
+    packId?: string;
+    tierId?: string;
+    modelName?: string;
   }) => Promise<{ text: string }>;
+  getGenerationState?: () => Promise<LocalGenerationState>;
+  clearGenerationState?: () => Promise<{ cleared: boolean }>;
+  cancelGeneration?: () => Promise<{ cancelled: boolean }>;
   addListener?: (
-    eventName: "downloadProgress" | "downloadComplete" | "downloadError",
+    eventName:
+      | "downloadProgress"
+      | "downloadComplete"
+      | "downloadError"
+      | "generationProgress"
+      | "generationComplete"
+      | "generationError",
     listener: (event: Record<string, unknown>) => void
   ) => Promise<PluginListenerHandle>;
 }
@@ -302,6 +377,79 @@ export async function deleteLocalModel(fileName: string): Promise<boolean> {
   return Boolean(res.deleted);
 }
 
+export async function getLocalGenerationState(): Promise<LocalGenerationState | null> {
+  const plugin = getNativePlugin();
+  if (!plugin || typeof plugin.getGenerationState !== "function") return null;
+  try {
+    return await plugin.getGenerationState();
+  } catch {
+    return null;
+  }
+}
+
+export async function clearLocalGenerationState(): Promise<void> {
+  const plugin = getNativePlugin();
+  if (!plugin || typeof plugin.clearGenerationState !== "function") return;
+  try {
+    await plugin.clearGenerationState();
+  } catch {
+    // Ignore
+  }
+}
+
+export async function cancelLocalGeneration(): Promise<boolean> {
+  const plugin = getNativePlugin();
+  if (!plugin || typeof plugin.cancelGeneration !== "function") return false;
+  try {
+    const res = await plugin.cancelGeneration();
+    return Boolean(res.cancelled);
+  } catch {
+    return false;
+  }
+}
+
+export async function subscribeGenerationEvents(handlers: {
+  onProgress?: (state: LocalGenerationState) => void;
+  onComplete?: (state: LocalGenerationState) => void;
+  onError?: (state: LocalGenerationState) => void;
+}): Promise<() => void> {
+  const plugin = getNativePlugin();
+  if (!plugin || typeof plugin.addListener !== "function") {
+    return () => undefined;
+  }
+  const handles: PluginListenerHandle[] = [];
+  try {
+    if (handlers.onProgress) {
+      handles.push(
+        await plugin.addListener("generationProgress", (raw) => {
+          handlers.onProgress?.(raw as unknown as LocalGenerationState);
+        })
+      );
+    }
+    if (handlers.onComplete) {
+      handles.push(
+        await plugin.addListener("generationComplete", (raw) => {
+          handlers.onComplete?.(raw as unknown as LocalGenerationState);
+        })
+      );
+    }
+    if (handlers.onError) {
+      handles.push(
+        await plugin.addListener("generationError", (raw) => {
+          handlers.onError?.(raw as unknown as LocalGenerationState);
+        })
+      );
+    }
+  } catch {
+    // Ignore unsupported event listeners
+  }
+  return () => {
+    for (const h of handles) {
+      void h.remove();
+    }
+  };
+}
+
 /**
  * Generates notes using the on-device GGUF model via the native plugin (Android/iOS).
  * Throws a clear error if the model is not downloaded or native inference is unavailable.
@@ -312,6 +460,7 @@ export async function generateWithNativeLocalModel(opts: {
   userPrompt: string;
   maxTokens?: number;
   contextSize?: number;
+  packId?: string;
 }): Promise<{ text: string; modelUsed: string }> {
   const plugin = getNativePlugin();
   if (!plugin) {
@@ -334,8 +483,11 @@ export async function generateWithNativeLocalModel(opts: {
     modelPath: downloaded.path,
     systemPrompt: opts.systemPrompt,
     userPrompt: opts.userPrompt,
-    maxTokens: opts.maxTokens ?? 1536,
-    contextSize: opts.contextSize ?? 4096
+    maxTokens: opts.maxTokens ?? 1280,
+    contextSize: opts.contextSize ?? 3072,
+    packId: opts.packId,
+    tierId: opts.tierId,
+    modelName: `${tier.modelName} (local)`
   });
   return {
     text: out.text,

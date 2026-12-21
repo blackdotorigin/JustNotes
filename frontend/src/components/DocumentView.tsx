@@ -21,9 +21,19 @@ import {
 import { cleanPackOcr, updatePack } from "../api";
 import { savePackLocal } from "../lib/localStore";
 import {
+  applyLocalGeneratedTextToPack,
   canRunLocalInferenceForTier,
   cleanPackWithLocalAi
 } from "../lib/localNotesPipeline";
+import {
+  cancelLocalGeneration,
+  clearActiveLocalGenMarker,
+  clearLocalGenerationState,
+  getLocalGenerationState,
+  readActiveLocalGenMarker,
+  subscribeGenerationEvents,
+  type LocalGenerationState
+} from "../lib/localAi";
 import {
   readPreferLocalAi,
   readSavedModelTier
@@ -40,6 +50,8 @@ interface Props {
   pack: PackDetail;
   allItems: PackSummary[];
   aiConfigured: boolean;
+  localModelTier?: string;
+  aiModalOpen?: boolean;
   sidebarOpen: boolean;
   onOpenSidebar: () => void;
   onOpenAiSettings: () => void;
@@ -85,6 +97,8 @@ export const DocumentView: React.FC<Props> = ({
   pack,
   allItems,
   aiConfigured,
+  localModelTier,
+  aiModalOpen,
   sidebarOpen,
   onOpenSidebar,
   onOpenAiSettings,
@@ -107,7 +121,34 @@ export const DocumentView: React.FC<Props> = ({
   const [copiedMd, setCopiedMd] = useState(false);
   const [sourceMode, setSourceMode] = useState(false);
   const [localAiReady, setLocalAiReady] = useState(false);
+  const [localGenProgress, setLocalGenProgress] = useState<LocalGenerationState | null>(null);
   const saveTimer = useRef<number | null>(null);
+  const packRef = useRef<PackDetail>(pack);
+  packRef.current = pack;
+  const onPackUpdatedRef = useRef(onPackUpdated);
+  onPackUpdatedRef.current = onPackUpdated;
+  const localRunInFlightRef = useRef(false);
+
+  const persistAndApplyPack = async (updated: PackDetail) => {
+    await savePackLocal(updated);
+    await Promise.allSettled([
+      updatePack(updated.metadata.video_id, {
+        section: "notes",
+        content: updated.notes_md,
+        title: updated.metadata.title,
+        status: "ai_enhanced"
+      }),
+      updatePack(updated.metadata.video_id, {
+        section: "code",
+        content: updated.code_snippets_md
+      }),
+      updatePack(updated.metadata.video_id, {
+        section: "diagrams",
+        content: updated.diagrams_md
+      })
+    ]);
+    onPackUpdatedRef.current(updated);
+  };
 
   useEffect(() => {
     let active = true;
@@ -127,7 +168,144 @@ export const DocumentView: React.FC<Props> = ({
     return () => {
       active = false;
     };
-  }, [pack.metadata.video_id, aiConfigured]);
+  }, [pack.metadata.video_id, aiConfigured, localModelTier, aiModalOpen]);
+
+  // Recover active, completed, or interrupted native local AI generation across reloads/switches.
+  useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+    const packId = pack.metadata.video_id;
+
+    const handleCompletedState = async (state: LocalGenerationState) => {
+      if (!active || state.packId !== packId || !state.resultText) return;
+      try {
+        const marker = readActiveLocalGenMarker();
+        const { pack: updated, stats } = applyLocalGeneratedTextToPack(
+          packRef.current,
+          state.resultText,
+          state.modelName || "Local AI",
+          marker && marker.packId === packId
+            ? {
+                charsBefore: marker.charsBefore,
+                framesUsed: marker.framesUsed,
+                framesSkipped: marker.framesSkipped
+              }
+            : undefined
+        );
+        await persistAndApplyPack(updated);
+        if (!active) return;
+        const modelLabel = stats.model_used ? ` with ${stats.model_used}` : "";
+        setCleanNotice({
+          kind: "ok",
+          text: `Generated clean notes, code & diagrams${modelLabel} (${stats.frames_processed} frames, ${stats.chars_before} → ${stats.chars_after} chars)`
+        });
+        setSection("notes");
+      } catch (err) {
+        if (!active) return;
+        setCleanNotice({
+          kind: "err",
+          text: err instanceof Error ? err.message : "Could not apply generated local notes."
+        });
+      } finally {
+        clearActiveLocalGenMarker();
+        void clearLocalGenerationState();
+        if (active) {
+          setCleaning(false);
+          setLocalGenProgress(null);
+        }
+      }
+    };
+
+    void getLocalGenerationState().then((nativeState) => {
+      if (!active) return;
+      const marker = readActiveLocalGenMarker();
+
+      if (nativeState && nativeState.generating && nativeState.packId === packId) {
+        setCleaning(true);
+        setLocalGenProgress(nativeState);
+        return;
+      }
+
+      if (
+        nativeState &&
+        nativeState.status === "completed" &&
+        nativeState.packId === packId &&
+        nativeState.resultText
+      ) {
+        void handleCompletedState(nativeState);
+        return;
+      }
+
+      if (
+        nativeState &&
+        (nativeState.status === "error" || nativeState.status === "cancelled") &&
+        nativeState.packId === packId
+      ) {
+        setCleaning(false);
+        setLocalGenProgress(null);
+        setCleanNotice({
+          kind: "err",
+          text:
+            nativeState.error ||
+            "Previous local generation stopped before completing. Try the Small model tier or close background apps."
+        });
+        clearActiveLocalGenMarker();
+        void clearLocalGenerationState();
+        return;
+      }
+
+      // Fallback crash detection if the Android process died before native state updated
+      if (marker && marker.packId === packId && (!nativeState || !nativeState.generating)) {
+        setCleaning(false);
+        setLocalGenProgress(null);
+        setCleanNotice({
+          kind: "err",
+          text: `Previous local generation with ${marker.modelName || "local AI"} stopped unexpectedly (likely low RAM or Android closed the app). Close background apps or try the Small tier.`
+        });
+        clearActiveLocalGenMarker();
+      }
+    });
+
+    void subscribeGenerationEvents({
+      onProgress: (state) => {
+        if (!active || state.packId !== packId) return;
+        setCleaning(true);
+        setLocalGenProgress(state);
+      },
+      onComplete: (state) => {
+        if (!active || state.packId !== packId) return;
+        if (!localRunInFlightRef.current) {
+          void handleCompletedState(state);
+        } else {
+          setLocalGenProgress(null);
+        }
+      },
+      onError: (state) => {
+        if (!active || state.packId !== packId) return;
+        if (!localRunInFlightRef.current) {
+          setCleaning(false);
+          setLocalGenProgress(null);
+          if (state.error) {
+            setCleanNotice({ kind: "err", text: state.error });
+          }
+          clearActiveLocalGenMarker();
+          void clearLocalGenerationState();
+        }
+      }
+    }).then((fn) => {
+      if (active) unsubscribe = fn;
+      else fn();
+    });
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [pack.metadata.video_id]);
+
+  useEffect(() => {
+    setCleanNotice(null);
+  }, [pack.metadata.video_id]);
 
   useEffect(() => {
     setSection("notes");
@@ -138,7 +316,6 @@ export const DocumentView: React.FC<Props> = ({
     });
     setTitle(pack.metadata.title);
     setSaveState("idle");
-    setCleanNotice(null);
     setSourceMode(false);
     if (saveTimer.current) {
       window.clearTimeout(saveTimer.current);
@@ -169,21 +346,25 @@ export const DocumentView: React.FC<Props> = ({
 
     setCleaning(true);
     setCleanNotice(null);
+    setLocalGenProgress(null);
     try {
       let stats: CleanOcrStats;
       let updated: PackDetail;
 
       if (localReady) {
+        localRunInFlightRef.current = true;
         const localRes = await cleanPackWithLocalAi(pack, chosenTier);
         stats = localRes.stats;
         updated = localRes.pack;
         await savePackLocal(updated);
+        void clearLocalGenerationState();
         // Best-effort sync of cleaned markdown sections back to the server
         await Promise.allSettled([
           updatePack(updated.metadata.video_id, {
             section: "notes",
             content: updated.notes_md,
-            title: updated.metadata.title
+            title: updated.metadata.title,
+            status: "ai_enhanced"
           }),
           updatePack(updated.metadata.video_id, {
             section: "code",
@@ -227,9 +408,14 @@ export const DocumentView: React.FC<Props> = ({
         }
       }
     } catch (err) {
+      if (localRunInFlightRef.current) {
+        void clearLocalGenerationState();
+      }
       setCleanNotice({ kind: "err", text: err instanceof Error ? err.message : "AI cleanup failed" });
     } finally {
+      localRunInFlightRef.current = false;
       setCleaning(false);
+      setLocalGenProgress(null);
     }
   };
 
@@ -479,20 +665,33 @@ export const DocumentView: React.FC<Props> = ({
                   <strong>
                     {isAiEnhanced
                       ? "Clean AI Notes Ready"
+                      : localAiReady
+                      ? "Generate Clean Notes Offline"
                       : aiConfigured
                       ? "Generate Clean Notes with AI"
                       : "Connect AI to Generate Clean Notes"}
                   </strong>
                   <span>
                     {isAiEnhanced
-                      ? "Notes, code snippets, and visual diagrams were synthesized in one single AI request."
+                      ? "Notes, code snippets, and visual diagrams were generated for this study pack."
+                      : localAiReady
+                      ? "Uses your downloaded on-device model to turn OCR into clean notes, code, and diagrams offline."
                       : aiConfigured
                       ? "Turns raw OCR + transcript into clean textbook notes, working code, and diagrams in one single request."
-                      : "Paste your API key once (model auto-detected) to automatically turn every video into clean textbook notes."}
+                      : "Download an on-device model or paste your API key once to turn every video into clean textbook notes."}
                   </span>
                 </div>
               </div>
               <div className="ai-banner-actions">
+                {cleaning && localGenProgress && (
+                  <button
+                    type="button"
+                    className="subtle-btn"
+                    onClick={() => void cancelLocalGeneration()}
+                  >
+                    Cancel
+                  </button>
+                )}
                 {cleanedCount > 0 && section !== "compare" && (
                   <button
                     type="button"
@@ -510,7 +709,13 @@ export const DocumentView: React.FC<Props> = ({
                 >
                   {cleaning ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
                   {cleaning
-                    ? "Generating..."
+                    ? localGenProgress?.phase === "loading"
+                      ? "Loading model..."
+                      : localGenProgress?.phase === "prefill"
+                      ? "Reading notes..."
+                      : localGenProgress && localGenProgress.tokensGenerated > 0
+                      ? `Generating (${localGenProgress.tokensGenerated}/${localGenProgress.maxTokens})...`
+                      : "Generating..."
                     : !localAiReady && !aiConfigured
                     ? "Connect AI"
                     : isAiEnhanced

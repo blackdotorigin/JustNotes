@@ -5,8 +5,13 @@ package com.justnotes.app;
  * Safely handles unsupported ABIs (e.g. x86 emulators) via `isAvailable()`.
  */
 public final class LlamaBridge {
+    public interface ProgressListener {
+        void onProgress(int tokensGenerated, int maxTokens, String phase);
+    }
+
     private static final boolean LOADED;
     private static final String LOAD_ERROR;
+    private static volatile ProgressListener progressListener;
 
     static {
         boolean ok = false;
@@ -29,6 +34,31 @@ public final class LlamaBridge {
 
     public static String getLoadError() {
         return LOAD_ERROR;
+    }
+
+    public static void setProgressListener(ProgressListener listener) {
+        progressListener = listener;
+    }
+
+    /** Called from C++ (`llama_jni.cpp`) on progress transitions. */
+    public static void onNativeProgress(int tokensGenerated, int maxTokens, String phase) {
+        ProgressListener listener = progressListener;
+        if (listener != null) {
+            try {
+                listener.onProgress(tokensGenerated, maxTokens, phase != null ? phase : "");
+            } catch (Throwable ignored) {
+                // Never propagate Java listener errors back across JNI
+            }
+        }
+    }
+
+    public static void cancel() {
+        if (!LOADED) return;
+        try {
+            nativeCancel();
+        } catch (Throwable ignored) {
+            // Safe no-op
+        }
     }
 
     /**
@@ -55,6 +85,8 @@ public final class LlamaBridge {
         int threads = getRecommendedThreads();
         return nativeGenerate(modelPath, systemPrompt, userPrompt, maxTokens, contextSize, threads);
     }
+
+    private static native void nativeCancel();
 
     private static native String nativeGenerate(
         String modelPath,
