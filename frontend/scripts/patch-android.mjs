@@ -115,6 +115,17 @@ if (fs.existsSync(manifestPath)) {
   console.warn("Warning: AndroidManifest.xml not found at", manifestPath);
 }
 
+// 4b. Bump Capacitor variables.gradle minSdkVersion from 22 -> 24 (required for posix_madvise in llama.cpp)
+const variablesGradlePath = path.join(androidRoot, "variables.gradle");
+if (fs.existsSync(variablesGradlePath)) {
+  let vars = fs.readFileSync(variablesGradlePath, "utf8");
+  const updated = vars.replace(/minSdkVersion\s*=\s*(?:1\d|2[0-3])\b/, "minSdkVersion = 24");
+  if (updated !== vars) {
+    fs.writeFileSync(variablesGradlePath, updated, "utf8");
+    console.log("Bumped minSdkVersion to 24 in android/variables.gradle.");
+  }
+}
+
 // 4. Enable CMake NDK build in app/build.gradle ONLY when llama.cpp source is present
 const appGradlePath = path.join(androidRoot, "app", "build.gradle");
 const llamaCmake = path.join(appCppDir, "llama.cpp", "CMakeLists.txt");
@@ -137,7 +148,7 @@ if (fs.existsSync(appGradlePath) && fs.existsSync(llamaCmake)) {
         externalNativeBuild {
             cmake {
                 cppFlags "-std=c++17 -O3"
-                arguments "-DANDROID_STL=c++_shared"
+                arguments "-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-24", "-DCMAKE_BUILD_TYPE=Release"
             }
         }
 `;
