@@ -507,14 +507,16 @@ async fn complete_upload(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    // Idempotent retry after completion.
+    // Idempotent retry after completion (return portable key `_videos/<filename>`).
     if session.completed {
         if let Some(ref path) = session.local_video_path {
+            let portable = justnotes_core::input::to_portable_video_key(path)
+                .unwrap_or_else(|| path.clone());
             return (
                 StatusCode::OK,
                 Json(UploadCompleteResponse {
                     upload_id: session.upload_id,
-                    local_video_path: path.clone(),
+                    local_video_path: portable,
                     file_name: session.file_name,
                     file_size: session.file_size,
                 }),
@@ -613,9 +615,11 @@ async fn complete_upload(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
-    let video_path_str = final_path.display().to_string();
+    let final_path_str = final_path.display().to_string();
+    let portable_key = justnotes_core::input::to_portable_video_key(&final_path_str)
+        .unwrap_or_else(|| final_path_str.clone());
     session.completed = true;
-    session.local_video_path = Some(video_path_str.clone());
+    session.local_video_path = Some(portable_key.clone());
     session.updated_at = Utc::now();
 
     if let Err(e) = save_session(&state, &session).await {
@@ -628,7 +632,7 @@ async fn complete_upload(
         StatusCode::OK,
         Json(UploadCompleteResponse {
             upload_id: session.upload_id,
-            local_video_path: video_path_str,
+            local_video_path: portable_key,
             file_name: session.file_name,
             file_size: session.file_size,
         }),

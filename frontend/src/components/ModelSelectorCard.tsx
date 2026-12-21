@@ -1,18 +1,37 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
   Cpu,
+  Download,
   HardDrive,
+  Info,
+  Loader2,
   Lock,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Trash2,
+  X,
   Zap
 } from "lucide-react";
 import { detectDeviceRam, type DeviceRamInfo } from "../lib/deviceRam";
 import {
+  cancelLocalModelDownload,
+  deleteLocalModel,
+  downloadLocalModel,
+  getLocalEngineStatus,
+  getLocalStorageInfo,
+  listLocalModels,
+  subscribeDownloadProgress,
+  type LocalEngineStatus,
+  type LocalModelFileInfo,
+  type LocalStorageInfo,
+  type ModelDownloadProgress
+} from "../lib/localAi";
+import {
+  formatBytes,
   getLockReason,
   getModelTierById,
   getRecommendedTierId,
@@ -20,9 +39,11 @@ import {
   MODEL_TIERS,
   OCR_ENGINE_SPEC,
   OS_OVERHEAD_GB,
+  readPreferLocalAi,
   readSavedModelTier,
   resolveSafeModelTier,
   saveModelTier,
+  savePreferLocalAi,
   type ModelTierId,
   type ModelTierSpec
 } from "../lib/modelTiers";
@@ -50,12 +71,33 @@ export const ModelSelectorCard: React.FC<Props> = ({
   const [previewRamGb, setPreviewRamGb] = useState<number | null>(null);
   const [showPreviewControls, setShowPreviewControls] = useState(false);
   const [internalTier, setInternalTier] = useState<ModelTierId>(() => readSavedModelTier() ?? "medium");
+  const [preferLocal, setPreferLocal] = useState<boolean>(() => readPreferLocalAi());
   const [shakingTier, setShakingTier] = useState<ModelTierId | null>(null);
-  const [lockNotice, setLockNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: "err" | "ok" | "info"; text: string } | null>(null);
+
+  const [engineStatus, setEngineStatus] = useState<LocalEngineStatus | null>(null);
+  const [storageInfo, setStorageInfo] = useState<LocalStorageInfo | null>(null);
+  const [localFiles, setLocalFiles] = useState<Record<string, LocalModelFileInfo>>({});
+  const [downloadingTier, setDownloadingTier] = useState<ModelTierId | null>(null);
+  const [progress, setProgress] = useState<ModelDownloadProgress | null>(null);
+
   const shakeTimerRef = useRef<number | null>(null);
+
+  const refreshLocalState = useCallback(async () => {
+    const [status, storage, files] = await Promise.all([
+      getLocalEngineStatus(),
+      getLocalStorageInfo(),
+      listLocalModels()
+    ]);
+    setEngineStatus(status);
+    setStorageInfo(storage);
+    setLocalFiles(files);
+  }, []);
 
   useEffect(() => {
     let active = true;
+    let unsubscribe: (() => void) | null = null;
+
     void detectDeviceRam().then((info) => {
       if (!active) return;
       setDeviceInfo(info);
@@ -68,13 +110,27 @@ export const ModelSelectorCard: React.FC<Props> = ({
       saveModelTier(safe);
       onSelectTier?.(safe);
     });
+
+    void refreshLocalState();
+    void subscribeDownloadProgress((evt) => {
+      if (!active) return;
+      setProgress(evt);
+    }).then((fn) => {
+      if (active) {
+        unsubscribe = fn;
+      } else {
+        fn();
+      }
+    });
+
     return () => {
       active = false;
+      unsubscribe?.();
       if (shakeTimerRef.current !== null) {
         window.clearTimeout(shakeTimerRef.current);
       }
     };
-    // Intentionally run once on mount to detect hardware RAM
+    // Intentionally run once on mount to detect hardware RAM & local storage
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -89,7 +145,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
 
   const activeSpec = getModelTierById(activeTierId);
 
-  // If the user switches the RAM preview lower, automatically snap off any locked tier
+  // If RAM preview drops below the active tier's requirement, snap to highest safe tier
   useEffect(() => {
     const current = controlledTier ?? internalTier;
     const spec = getModelTierById(current);
@@ -118,7 +174,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
 
   const triggerShake = (tier: ModelTierSpec, reason: string) => {
     setShakingTier(tier.id);
-    setLockNotice(reason);
+    setNotice({ kind: "err", text: reason });
     if (shakeTimerRef.current !== null) {
       window.clearTimeout(shakeTimerRef.current);
     }
@@ -134,12 +190,85 @@ export const ModelSelectorCard: React.FC<Props> = ({
       if (reason) triggerShake(tier, reason);
       return;
     }
-    setLockNotice(null);
+    setNotice(null);
     setInternalTier(tier.id);
     if (previewRamGb === null) {
       saveModelTier(tier.id);
     }
     onSelectTier?.(tier.id);
+  };
+
+  const handleTogglePreferLocal = (next: boolean) => {
+    setPreferLocal(next);
+    savePreferLocalAi(next);
+  };
+
+  const handleDownload = async (tier: ModelTierSpec, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const locked = isModelTierLocked(tier, effectiveRamGb, effectiveLowRam);
+    if (locked) {
+      const reason = getLockReason(tier, effectiveRamGb, effectiveLowRam);
+      if (reason) triggerShake(tier, reason);
+      return;
+    }
+    if (downloadingTier) return;
+
+    setDownloadingTier(tier.id);
+    setProgress({
+      tierId: tier.id,
+      fileName: tier.fileName,
+      bytesDownloaded: localFiles[`${tier.fileName}.part`]?.bytes ?? 0,
+      totalBytes: tier.expectedBytes,
+      percent: 0,
+      speedBps: 0
+    });
+    setNotice({ kind: "info", text: `Downloading ${tier.modelName} (${tier.quantization})…` });
+
+    try {
+      const saved = await downloadLocalModel(tier);
+      setLocalFiles((prev) => {
+        const next = { ...prev };
+        delete next[`${tier.fileName}.part`];
+        next[saved.fileName] = saved;
+        return next;
+      });
+      setInternalTier(tier.id);
+      if (previewRamGb === null) saveModelTier(tier.id);
+      onSelectTier?.(tier.id);
+      setNotice({
+        kind: "ok",
+        text: `${tier.modelName} downloaded (${formatBytes(saved.bytes)}) into app storage.`
+      });
+      void refreshLocalState();
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Model download failed."
+      });
+      void refreshLocalState();
+    } finally {
+      setDownloadingTier(null);
+      setProgress(null);
+    }
+  };
+
+  const handleCancelDownload = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    await cancelLocalModelDownload();
+  };
+
+  const handleDelete = async (tier: ModelTierSpec, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      await deleteLocalModel(tier.fileName);
+      setNotice({ kind: "info", text: `Removed ${tier.modelName} from device storage.` });
+      await refreshLocalState();
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Failed to delete model."
+      });
+    }
   };
 
   const renderTierIcon = (id: ModelTierId) => {
@@ -184,6 +313,24 @@ export const ModelSelectorCard: React.FC<Props> = ({
         </div>
       </div>
 
+      {storageInfo && (
+        <div className="model-storage-line">
+          <span>
+            <HardDrive size={12} /> App storage: <strong>{formatBytes(storageInfo.freeBytes)}</strong> free
+          </span>
+          <span className="model-storage-path" title={storageInfo.modelsDir}>
+            Dynamic sandbox (`justnotes/models`)
+          </span>
+        </div>
+      )}
+
+      {engineStatus && !engineStatus.inferenceAvailable && (
+        <div className="model-engine-banner">
+          <Info size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>{engineStatus.reason}</span>
+        </div>
+      )}
+
       {showPreviewControls && (
         <div className="model-preview-bar">
           <span className="model-preview-label">Test RAM lockout:</span>
@@ -193,7 +340,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
               className={`model-preview-chip ${previewRamGb === null ? "is-active" : ""}`}
               onClick={() => {
                 setPreviewRamGb(null);
-                setLockNotice(null);
+                setNotice(null);
               }}
             >
               Auto ({deviceInfo.tierGb}G)
@@ -205,7 +352,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
                 className={`model-preview-chip ${previewRamGb === gb ? "is-active" : ""}`}
                 onClick={() => {
                   setPreviewRamGb(gb);
-                  setLockNotice(null);
+                  setNotice(null);
                 }}
               >
                 {gb} GB
@@ -227,7 +374,7 @@ export const ModelSelectorCard: React.FC<Props> = ({
           <div
             className="ram-meter-seg is-os"
             style={{ width: `${osPct}%` }}
-            title={`Android + UI (~${OS_OVERHEAD_GB.toFixed(1)} GB)`}
+            title={`OS + UI (~${OS_OVERHEAD_GB.toFixed(1)} GB)`}
           />
           <div
             className={`ram-meter-seg is-model is-tier-${activeSpec.id}`}
@@ -250,11 +397,17 @@ export const ModelSelectorCard: React.FC<Props> = ({
           const lockReason = getLockReason(tier, effectiveRamGb, effectiveLowRam);
           const isShaking = shakingTier === tier.id;
 
+          const fileInfo = localFiles[tier.fileName];
+          const partialInfo = localFiles[`${tier.fileName}.part`];
+          const isDownloaded = Boolean(fileInfo && !fileInfo.partial);
+          const isDownloadingThis = downloadingTier === tier.id;
+          const pct = isDownloadingThis && progress ? progress.percent : 0;
+
           return (
-            <button
+            <div
               key={tier.id}
-              type="button"
               role="radio"
+              tabIndex={locked ? -1 : 0}
               aria-checked={selected}
               aria-disabled={locked}
               className={[
@@ -268,6 +421,12 @@ export const ModelSelectorCard: React.FC<Props> = ({
                 .join(" ")}
               style={{ animationDelay: `${idx * 55}ms` }}
               onClick={() => handleSelect(tier)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleSelect(tier);
+                }
+              }}
             >
               <div className="model-tier-top">
                 <span className={`model-tier-icon is-tier-${tier.id}`}>
@@ -282,6 +441,11 @@ export const ModelSelectorCard: React.FC<Props> = ({
                     </span>
                     {recommended && !locked && (
                       <span className="model-tier-rec-badge">Recommended</span>
+                    )}
+                    {isDownloaded && (
+                      <span className="model-tier-downloaded-badge">
+                        <Check size={10} /> Downloaded
+                      </span>
                     )}
                     {locked && (
                       <span className="model-tier-lock-badge">
@@ -305,15 +469,77 @@ export const ModelSelectorCard: React.FC<Props> = ({
 
               <p className="model-tier-summary">{tier.summary}</p>
 
-              <div className="model-tier-specs">
-                <span>
-                  <HardDrive size={11} /> {tier.downloadSizeGb} GB download
-                </span>
-                <span>
-                  <Cpu size={11} /> ~{tier.activeRamGb} GB RAM
-                </span>
-                <span>Min {tier.minRamGb} GB phone</span>
+              <div className="model-tier-specs-row">
+                <div className="model-tier-specs">
+                  <span>
+                    <HardDrive size={11} />{" "}
+                    {isDownloaded ? formatBytes(fileInfo.bytes) : `${tier.downloadSizeGb} GB`}
+                  </span>
+                  <span>
+                    <Cpu size={11} /> ~{tier.activeRamGb} GB RAM
+                  </span>
+                  <span>Min {tier.minRamGb} GB</span>
+                </div>
+
+                {!locked && (
+                  <div className="model-tier-actions">
+                    {isDownloadingThis ? (
+                      <button
+                        type="button"
+                        className="model-action-btn is-cancel"
+                        onClick={(e) => void handleCancelDownload(e)}
+                      >
+                        <X size={12} /> Cancel
+                      </button>
+                    ) : isDownloaded ? (
+                      <button
+                        type="button"
+                        className="model-action-btn is-delete"
+                        onClick={(e) => void handleDelete(tier, e)}
+                        title={`Delete ${tier.fileName}`}
+                      >
+                        <Trash2 size={12} /> Delete
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="model-action-btn is-download"
+                        disabled={downloadingTier !== null || !engineStatus?.nativePluginAvailable}
+                        onClick={(e) => void handleDownload(tier, e)}
+                        title={
+                          engineStatus?.nativePluginAvailable
+                            ? `Download ${tier.fileName}`
+                            : "Open JustNotes Android app to download"
+                        }
+                      >
+                        <Download size={12} />{" "}
+                        {partialInfo ? "Resume" : "Download"}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {isDownloadingThis && progress && (
+                <div className="model-download-progress">
+                  <div className="model-download-bar">
+                    <div
+                      className="model-download-fill"
+                      style={{ width: `${Math.min(100, Math.max(2, pct))}%` }}
+                    />
+                  </div>
+                  <div className="model-download-meta">
+                    <span>
+                      <Loader2 size={11} className="spin" /> {pct.toFixed(1)}% ·{" "}
+                      {formatBytes(progress.bytesDownloaded)} /{" "}
+                      {formatBytes(progress.totalBytes || tier.expectedBytes)}
+                    </span>
+                    <span>
+                      {progress.speedBps > 0 ? `${formatBytes(progress.speedBps)}/s` : "Connecting…"}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {locked && lockReason && (
                 <div className="model-tier-lock-msg">
@@ -321,15 +547,36 @@ export const ModelSelectorCard: React.FC<Props> = ({
                   <span>{lockReason}</span>
                 </div>
               )}
-            </button>
+            </div>
           );
         })}
       </div>
 
-      {lockNotice && (
-        <div className="model-lock-toast" role="alert">
-          <Lock size={13} />
-          <span>{lockNotice}</span>
+      <label className="model-prefer-local-row">
+        <input
+          type="checkbox"
+          checked={preferLocal}
+          onChange={(e) => handleTogglePreferLocal(e.target.checked)}
+        />
+        <span>
+          <strong>Use on-device model by default</strong> when pressing “Clean notes with AI”
+          (falls back to Cloud API if not downloaded or unavailable)
+        </span>
+      </label>
+
+      {notice && (
+        <div
+          className={`model-lock-toast is-${notice.kind}`}
+          role={notice.kind === "err" ? "alert" : "status"}
+        >
+          {notice.kind === "err" ? (
+            <AlertTriangle size={13} />
+          ) : notice.kind === "ok" ? (
+            <Check size={13} />
+          ) : (
+            <Info size={13} />
+          )}
+          <span>{notice.text}</span>
         </div>
       )}
 

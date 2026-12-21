@@ -23,6 +23,14 @@ import {
 } from "lucide-react";
 import { cleanPackOcr, updatePack } from "../api";
 import { savePackLocal } from "../lib/localStore";
+import {
+  canRunLocalInferenceForTier,
+  cleanPackWithLocalAi
+} from "../lib/localNotesPipeline";
+import {
+  readPreferLocalAi,
+  readSavedModelTier
+} from "../lib/modelTiers";
 import type { CleanOcrStats, DocSection, PackDetail, PackSummary } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { NotionEditor } from "./NotionEditor";
@@ -101,7 +109,28 @@ export const DocumentView: React.FC<Props> = ({
   const [title, setTitle] = useState(pack.metadata.title);
   const [saveState, setSaveState] = useState<"idle" | "dirty" | "saving" | "saved">("idle");
   const [copiedMd, setCopiedMd] = useState(false);
+  const [localAiReady, setLocalAiReady] = useState(false);
   const saveTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const preferLocal = readPreferLocalAi();
+    const chosenTier = readSavedModelTier() ?? "medium";
+    if (!preferLocal) {
+      setLocalAiReady(false);
+      return;
+    }
+    void canRunLocalInferenceForTier(chosenTier)
+      .then((ok) => {
+        if (active) setLocalAiReady(ok);
+      })
+      .catch(() => {
+        if (active) setLocalAiReady(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [pack.metadata.video_id, aiConfigured]);
 
   useEffect(() => {
     setSection("notes");
@@ -129,15 +158,51 @@ export const DocumentView: React.FC<Props> = ({
   const currentMd = drafts[docSection];
 
   const handleCleanWithAi = async () => {
-    if (!aiConfigured) {
+    const preferLocal = readPreferLocalAi();
+    const chosenTier = readSavedModelTier() ?? "medium";
+    const localReady = preferLocal
+      ? await canRunLocalInferenceForTier(chosenTier)
+      : false;
+
+    if (!localReady && !aiConfigured) {
       onOpenAiSettings();
       return;
     }
+
     setCleaning(true);
     setCleanNotice(null);
     try {
-      const { stats, pack: updated }: { stats: CleanOcrStats; pack: PackDetail } =
-        await cleanPackOcr(pack.metadata.video_id);
+      let stats: CleanOcrStats;
+      let updated: PackDetail;
+
+      if (localReady) {
+        const localRes = await cleanPackWithLocalAi(pack, chosenTier);
+        stats = localRes.stats;
+        updated = localRes.pack;
+        await savePackLocal(updated);
+        // Best-effort sync of cleaned markdown sections back to the server
+        await Promise.allSettled([
+          updatePack(updated.metadata.video_id, {
+            section: "notes",
+            content: updated.notes_md,
+            title: updated.metadata.title
+          }),
+          updatePack(updated.metadata.video_id, {
+            section: "code",
+            content: updated.code_snippets_md
+          }),
+          updatePack(updated.metadata.video_id, {
+            section: "diagrams",
+            content: updated.diagrams_md
+          })
+        ]);
+      } else {
+        const cloudRes: { stats: CleanOcrStats; pack: PackDetail } =
+          await cleanPackOcr(pack.metadata.video_id);
+        stats = cloudRes.stats;
+        updated = cloudRes.pack;
+      }
+
       onPackUpdated(updated);
       if (stats.notes_enhanced) {
         const modelLabel = stats.model_used ? ` with ${stats.model_used}` : "";
@@ -459,12 +524,16 @@ export const DocumentView: React.FC<Props> = ({
                   disabled={cleaning}
                 >
                   {cleaning ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-                  {!aiConfigured
-                    ? "Connect AI"
-                    : cleaning
+                  {cleaning
                     ? "Generating..."
+                    : !localAiReady && !aiConfigured
+                    ? "Connect AI"
                     : isAiEnhanced
-                    ? "Regenerate Notes"
+                    ? localAiReady
+                      ? "Regenerate Notes (Local)"
+                      : "Regenerate Notes"
+                    : localAiReady
+                    ? "Generate Clean Notes (Local)"
                     : "Generate Clean Notes"}
                 </button>
               </div>

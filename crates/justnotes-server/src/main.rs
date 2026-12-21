@@ -1195,7 +1195,11 @@ async fn execute_tracked_job(
 }
 
 fn cleanup_cancelled_job_artifacts(output_root: &Path, input: &str, local_video_path: Option<&str>) {
-    let maybe_local = local_video_path.map(Path::new);
+    let resolved_local = local_video_path.and_then(|raw| {
+        justnotes_core::input::resolve_managed_video_path(output_root, raw)
+            .or_else(|| Some(PathBuf::from(raw)))
+    });
+    let maybe_local = resolved_local.as_deref();
     let Ok((maybe_id, _)) = justnotes_core::input::resolve_input_target(input, maybe_local) else {
         return;
     };
@@ -1436,8 +1440,23 @@ async fn create_job(
             .into_response();
     }
 
-    // Security check: if a client supplies local_video_path, restrict it strictly to output_root/_videos/.
-    let safe_local_video = if let Some(ref raw_path) = req.local_video_path.as_deref().filter(|s| !s.trim().is_empty()) {
+    // Security check: if a client supplies local_video_path, normalize it to a portable
+    // `_videos/<filename>` key and restrict it strictly to the active `<output_root>/_videos/` directory.
+    let safe_local_video = if let Some(raw_path) = req.local_video_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(portable_key) = justnotes_core::input::to_portable_video_key(raw_path) else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Access to arbitrary server file paths is forbidden." })),
+            )
+                .into_response();
+        };
+        let Some(candidate) = justnotes_core::input::resolve_managed_video_path(&state.output_root, &portable_key) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid uploaded video path." })),
+            )
+                .into_response();
+        };
         let videos_root = state.output_root.join("_videos");
         let Ok(canon_root) = std::fs::canonicalize(&videos_root) else {
             return (
@@ -1446,10 +1465,12 @@ async fn create_job(
             )
                 .into_response();
         };
-        let Ok(canon_target) = std::fs::canonicalize(raw_path) else {
+        let Ok(canon_target) = std::fs::canonicalize(&candidate) else {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "Uploaded video file not found." })),
+                Json(serde_json::json!({
+                    "error": "Uploaded video file is no longer on the server (ephemeral storage may have reset). Please re-upload the video."
+                })),
             )
                 .into_response();
         };
@@ -1460,7 +1481,7 @@ async fn create_job(
             )
                 .into_response();
         }
-        Some(canon_target.display().to_string())
+        Some(portable_key)
     } else {
         None
     };

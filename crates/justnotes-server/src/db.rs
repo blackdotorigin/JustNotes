@@ -28,12 +28,18 @@ pub struct QueuedJobPayload {
 
 impl QueuedJobPayload {
     pub fn into_pipeline_config(self, output_root: &Path) -> PipelineConfig {
+        let resolved_local = self
+            .local_video_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                justnotes_core::input::resolve_managed_video_path(output_root, raw)
+                    .unwrap_or_else(|| std::path::PathBuf::from(raw))
+            });
         PipelineConfig {
             input: self.input,
-            local_video_path: self
-                .local_video_path
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from),
+            local_video_path: resolved_local,
             preferred_lang: self.preferred_lang,
             output_root: output_root.to_path_buf(),
             baseline_interval_secs: self.baseline_interval_secs,

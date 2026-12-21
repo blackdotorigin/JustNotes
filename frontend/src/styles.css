@@ -3645,6 +3645,174 @@ code, pre {
   color: var(--vn-ink-soft);
 }
 
+.model-storage-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.73rem;
+  color: var(--vn-ink-soft);
+}
+
+.model-storage-line > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.model-storage-path {
+  color: var(--vn-ink-muted);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.67rem;
+}
+
+.model-engine-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--vn-peach-soft);
+  border: 1px solid var(--vn-line);
+  font-size: 0.73rem;
+  line-height: 1.4;
+  color: var(--vn-ink-soft);
+}
+
+.model-tier-downloaded-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.67rem;
+  font-weight: 600;
+  background: var(--md-success-container);
+  color: var(--md-success);
+}
+
+.model-tier-specs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.model-tier-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.model-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--vn-line-strong);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--vn-ivory);
+  color: var(--vn-ink);
+  transition: transform 130ms ease, background-color 150ms ease, opacity 150ms ease;
+}
+
+.model-action-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.model-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.model-action-btn.is-download {
+  background: var(--vn-navy);
+  color: var(--vn-ivory);
+  border-color: var(--vn-navy);
+}
+
+.model-action-btn.is-delete {
+  color: var(--md-error);
+  border-color: var(--md-error-container);
+  background: var(--md-error-container);
+}
+
+.model-action-btn.is-cancel {
+  color: var(--md-warning);
+  border-color: var(--md-warning-container);
+  background: var(--md-warning-container);
+}
+
+.model-download-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 2px;
+}
+
+.model-download-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--vn-sage-deep);
+  overflow: hidden;
+  border: 1px solid var(--vn-line);
+}
+
+.model-download-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--vn-teal);
+  transition: width 220ms linear;
+}
+
+.model-download-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.7rem;
+  color: var(--vn-ink-muted);
+}
+
+.model-download-meta span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.model-prefer-local-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--vn-sage);
+  border: 1px solid var(--vn-line);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--vn-ink-soft);
+  cursor: pointer;
+}
+
+.model-prefer-local-row input {
+  margin-top: 2px;
+  accent-color: var(--vn-teal);
+}
+
+.model-lock-toast.is-ok {
+  background: var(--md-success-container);
+  color: var(--md-success);
+}
+
+.model-lock-toast.is-info {
+  background: var(--vn-teal-soft);
+  color: var(--vn-ink);
+}
+
 .model-foot-summary {
   font-size: 0.78rem;
   color: var(--vn-ink-soft);

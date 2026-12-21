@@ -5,6 +5,9 @@ export interface ModelTierSpec {
   label: string;
   accuracyLabel: string;
   modelName: string;
+  fileName: string;
+  downloadUrl: string;
+  expectedBytes: number;
   paramsLabel: string;
   quantization: string;
   downloadSizeGb: number;
@@ -28,6 +31,10 @@ export const MODEL_TIERS: ModelTierSpec[] = [
     label: "Small",
     accuracyLabel: "Low accuracy",
     modelName: "LFM2-1.2B",
+    fileName: "LFM2-1.2B-Q4_K_M.gguf",
+    downloadUrl:
+      "https://huggingface.co/LiquidAI/LFM2-1.2B-GGUF/resolve/main/LFM2-1.2B-Q4_K_M.gguf",
+    expectedBytes: 760_000_000,
     paramsLabel: "1.2B",
     quantization: "Q4_K_M",
     downloadSizeGb: 0.75,
@@ -41,6 +48,10 @@ export const MODEL_TIERS: ModelTierSpec[] = [
     label: "Medium",
     accuracyLabel: "Good accuracy",
     modelName: "Qwen3-1.7B",
+    fileName: "Qwen3-1.7B-Q4_K_M.gguf",
+    downloadUrl:
+      "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+    expectedBytes: 1_280_000_000,
     paramsLabel: "1.7B",
     quantization: "Q4_K_M",
     downloadSizeGb: 1.28,
@@ -54,6 +65,10 @@ export const MODEL_TIERS: ModelTierSpec[] = [
     label: "High",
     accuracyLabel: "Best accuracy",
     modelName: "Qwen3-4B",
+    fileName: "Qwen3-4B-Q4_K_M.gguf",
+    downloadUrl:
+      "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+    expectedBytes: 2_500_000_000,
     paramsLabel: "3B–4B",
     quantization: "Q4_K_M",
     downloadSizeGb: 2.4,
@@ -65,6 +80,7 @@ export const MODEL_TIERS: ModelTierSpec[] = [
 ];
 
 export const MODEL_TIER_STORAGE_KEY = "justnotes-mobile-model-tier";
+export const PREFER_LOCAL_AI_STORAGE_KEY = "justnotes-prefer-local-ai";
 
 /** Approximate RAM reserved by Android OS + WebView before loading a local LLM. */
 export const OS_OVERHEAD_GB = 1.4;
@@ -142,4 +158,32 @@ export function saveModelTier(tier: ModelTierId): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+/** Defaults to true so JustNotes prefers on-device AI whenever available. */
+export function readPreferLocalAi(): boolean {
+  try {
+    const raw = window.localStorage.getItem(PREFER_LOCAL_AI_STORAGE_KEY);
+    if (raw === "false") return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function savePreferLocalAi(prefer: boolean): void {
+  try {
+    window.localStorage.setItem(PREFER_LOCAL_AI_STORAGE_KEY, String(prefer));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${Math.round(mb)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }

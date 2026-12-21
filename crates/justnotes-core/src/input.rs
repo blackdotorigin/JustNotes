@@ -118,6 +118,39 @@ pub fn canonical_youtube_url(video_id: &str) -> String {
     format!("https://www.youtube.com/watch?v={video_id}")
 }
 
+/// Converts a managed video path into a portable, OS-independent key (`_videos/<filename>`).
+/// Works identically across Linux, Docker, Windows, macOS, Android, and iOS.
+pub fn to_portable_video_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let after_marker = if let Some(rest) = normalized.strip_prefix("_videos/") {
+        rest
+    } else if let Some(idx) = normalized.rfind("/_videos/") {
+        &normalized[idx + "/_videos/".len()..]
+    } else if !normalized.contains('/') {
+        normalized.as_str()
+    } else {
+        return None;
+    };
+
+    let filename = after_marker.trim_matches('/');
+    if filename.is_empty() || filename.contains('/') || filename.contains("..") || filename == "." {
+        return None;
+    }
+    Some(format!("_videos/{filename}"))
+}
+
+/// Resolves a portable key (`_videos/<filename>`) OR a legacy OS-specific path
+/// (e.g. `/data/_videos/foo.mp4` or `C:\...\data\_videos\foo.mp4`) dynamically against `output_root`.
+pub fn resolve_managed_video_path(output_root: &Path, raw: &str) -> Option<PathBuf> {
+    let key = to_portable_video_key(raw)?;
+    let filename = key.strip_prefix("_videos/")?;
+    Some(output_root.join("_videos").join(filename))
+}
+
 /// Resolves whether the user input is a local file path, a YouTube URL/ID, or both.
 pub fn resolve_input_target(
     input: &str,
@@ -723,5 +756,28 @@ mod tests {
         let (lang_hi, src_hi) = select_subtitle_track("hi", &creator, &auto).unwrap();
         assert_eq!(lang_hi, "hi");
         assert_eq!(src_hi, TranscriptSource::CreatorCaptions);
+    }
+
+    #[test]
+    fn resolves_portable_and_legacy_managed_video_paths() {
+        let root = Path::new("/tmp/custom-justnotes-root");
+        assert_eq!(
+            to_portable_video_key("_videos/lecture-1234.mp4").as_deref(),
+            Some("_videos/lecture-1234.mp4")
+        );
+        assert_eq!(
+            to_portable_video_key("/data/_videos/lecture-1234.mp4").as_deref(),
+            Some("_videos/lecture-1234.mp4")
+        );
+        assert_eq!(
+            to_portable_video_key(r"C:\Users\dev\JustNotes\data\_videos\lecture-1234.mp4").as_deref(),
+            Some("_videos/lecture-1234.mp4")
+        );
+        assert_eq!(
+            resolve_managed_video_path(root, "/data/_videos/lecture-1234.mp4"),
+            Some(root.join("_videos").join("lecture-1234.mp4"))
+        );
+        assert_eq!(to_portable_video_key("_videos/../secret.txt"), None);
+        assert_eq!(to_portable_video_key("/etc/passwd"), None);
     }
 }

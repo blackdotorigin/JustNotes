@@ -21,39 +21,45 @@ if (!fs.existsSync(androidRoot)) {
   process.exit(1);
 }
 
-// 1. Copy native DeviceRamPlugin.java into the Capacitor Android project
+// 1. Copy native Capacitor plugins into the generated Android project
 fs.mkdirSync(appJavaDir, { recursive: true });
-const srcPlugin = path.join(frontendRoot, "android-native", "DeviceRamPlugin.java");
-const dstPlugin = path.join(appJavaDir, "DeviceRamPlugin.java");
-fs.copyFileSync(srcPlugin, dstPlugin);
-console.log("Copied DeviceRamPlugin.java ->", dstPlugin);
+for (const pluginFile of ["DeviceRamPlugin.java", "LocalAiPlugin.java"]) {
+  const srcPlugin = path.join(frontendRoot, "android-native", pluginFile);
+  const dstPlugin = path.join(appJavaDir, pluginFile);
+  fs.copyFileSync(srcPlugin, dstPlugin);
+  console.log(`Copied ${pluginFile} ->`, dstPlugin);
+}
 
-// 2. Register DeviceRamPlugin inside MainActivity.java (Capacitor 6)
+// 2. Register native plugins inside MainActivity.java (Capacitor 6)
 const mainActivityPath = path.join(appJavaDir, "MainActivity.java");
 if (fs.existsSync(mainActivityPath)) {
   let java = fs.readFileSync(mainActivityPath, "utf8");
-  if (!java.includes("DeviceRamPlugin.class")) {
+  const missing = ["DeviceRamPlugin.class", "LocalAiPlugin.class"].filter(
+    (cls) => !java.includes(cls)
+  );
+  if (missing.length > 0) {
     if (!java.includes("import android.os.Bundle;")) {
       java = java.replace(
         "import com.getcapacitor.BridgeActivity;",
         "import android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;"
       );
     }
+    const registrations = missing.map((cls) => `registerPlugin(${cls});`).join("\n        ");
     if (java.includes("protected void onCreate(Bundle savedInstanceState)")) {
       java = java.replace(
         /super\.onCreate\(savedInstanceState\);/,
-        "registerPlugin(DeviceRamPlugin.class);\n        super.onCreate(savedInstanceState);"
+        `${registrations}\n        super.onCreate(savedInstanceState);`
       );
     } else {
       java = java.replace(
         /public class MainActivity extends BridgeActivity\s*\{\s*\}/,
-        `public class MainActivity extends BridgeActivity {\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        registerPlugin(DeviceRamPlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n}`
+        `public class MainActivity extends BridgeActivity {\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        ${registrations}\n        super.onCreate(savedInstanceState);\n    }\n}`
       );
     }
     fs.writeFileSync(mainActivityPath, java, "utf8");
-    console.log("Patched MainActivity.java to register DeviceRamPlugin.");
+    console.log("Patched MainActivity.java to register:", missing.join(", "));
   } else {
-    console.log("MainActivity.java already registers DeviceRamPlugin.");
+    console.log("MainActivity.java already registers all native plugins.");
   }
 } else {
   console.warn("Warning: MainActivity.java not found at", mainActivityPath);
