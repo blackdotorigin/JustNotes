@@ -1,5 +1,5 @@
 use crate::align::align_frames_with_transcript;
-use crate::frames::{extract_candidate_frames, select_and_classify_frames};
+use crate::frames::{extract_candidate_frames, select_and_classify_frame_stream};
 use crate::input::{
     canonical_youtube_url, check_tools, download_video, fetch_subtitles, fetch_youtube_metadata,
     probe_local_video, resolve_input_target,
@@ -37,6 +37,22 @@ fn emit(tx: &Option<mpsc::UnboundedSender<PipelineProgress>>, stage: &str, messa
     }
 }
 
+struct AbortTaskOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Runs the complete YouTube-to-Visual-Textbook pipeline with the default offline synthesizer.
 pub async fn run_pipeline(
     config: PipelineConfig,
@@ -70,23 +86,39 @@ pub async fn run_pipeline_with_synthesizer(
         .clone()
         .unwrap_or_else(|| sanitize_local_id(&config.input));
 
-    // Download video directly when no local video path was supplied and download is enabled.
-    if local_video.is_none() && config.allow_video_download && tools.yt_dlp && prelim_id.len() == 11
-    {
-        emit(&progress_tx, "download", "Downloading video locally (up to 720p)", 10);
-        let cache_dir = config.output_root.join("_videos");
-        match download_video(&prelim_id, &cache_dir).await {
-            Ok(path) => local_video = Some(path),
-            Err(e) => warnings.push(format!("Video download failed (continuing without video frames): {e}")),
+    if maybe_id.is_some() {
+        let prelim_output_dir = config.output_root.join(&prelim_id);
+        if prelim_output_dir.exists() && !config.overwrite {
+            return Err(PipelineError::OutputExists(prelim_output_dir));
         }
     }
 
-    if local_video.is_some() && !tools.ffmpeg {
-        warnings.push("`ffmpeg` not found; visual frame extraction skipped.".to_string());
-    }
+    // Start remote video download before metadata and subtitle retrieval so the network work overlaps.
+    let download_task = if local_video.is_none()
+        && config.allow_video_download
+        && tools.yt_dlp
+        && prelim_id.len() == 11
+    {
+        emit(
+            &progress_tx,
+            "download",
+            "Downloading video locally (up to 720p)",
+            10,
+        );
+        let cache_dir = config.output_root.join("_videos");
+        let video_id = prelim_id.clone();
+        Some(tokio::spawn(async move {
+            download_video(&video_id, &cache_dir).await
+        }))
+    } else {
+        None
+    };
+    let _download_task_guard = download_task
+        .as_ref()
+        .map(|task| AbortTaskOnDrop(task.abort_handle()));
 
-    // Step 1: Probe local video if provided or downloaded.
-    let local_probe = if let Some(ref vpath) = local_video {
+    // Probe a supplied local video while the remote download is in progress.
+    let mut local_probe = if let Some(ref vpath) = local_video {
         if tools.ffprobe {
             emit(&progress_tx, "probe", "Inspecting local video metadata", 16);
             match probe_local_video(vpath).await {
@@ -120,42 +152,91 @@ pub async fn run_pipeline_with_synthesizer(
     std::fs::create_dir_all(&output_dir)
         .with_context(|| format!("Failed to create output directory {}", output_dir.display()))?;
 
-    let work_dir = output_dir.join(".work");
+    let work_dir = output_dir.join(format!(".work-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&work_dir).context("Failed to create temp work directory")?;
+    let _work_dir_guard = RemoveDirOnDrop(work_dir.clone());
 
-    // Step 2: Fetch remote YouTube metadata & captions if `yt-dlp` is available.
-    let yt_meta = if tools.yt_dlp && video_id.len() == 11 {
-        emit(&progress_tx, "metadata", "Fetching YouTube metadata and subtitle list", 24);
-        match fetch_youtube_metadata(&video_id).await {
+    // Fetch remote metadata and subtitles while the video download runs in the background.
+    let (yt_meta, sub_result) = if tools.yt_dlp && video_id.len() == 11 {
+        emit(
+            &progress_tx,
+            "metadata",
+            "Fetching YouTube metadata and subtitle list",
+            24,
+        );
+        let yt_meta = match fetch_youtube_metadata(&video_id).await {
             Ok(m) => Some(m),
             Err(e) => {
-                warnings.push(format!("Remote YouTube metadata fetch failed (continuing offline): {e}"));
+                warnings.push(format!(
+                    "Remote YouTube metadata fetch failed (continuing offline): {e}"
+                ));
                 None
             }
-        }
-    } else {
-        None
-    };
+        };
 
-    emit(&progress_tx, "transcript", "Retrieving and normalizing captions", 35);
-    let sub_result = if tools.yt_dlp && video_id.len() == 11 {
-        fetch_subtitles(
+        emit(
+            &progress_tx,
+            "transcript",
+            "Retrieving and normalizing captions",
+            35,
+        );
+        let sub_result = fetch_subtitles(
             &video_id,
             &config.preferred_lang,
             config.strict_lang,
             yt_meta.as_ref(),
             &work_dir,
         )
-        .await
+        .await;
+        (yt_meta, sub_result)
     } else {
-        crate::input::SubtitleFetchResult {
-            vtt_content: None,
-            source: TranscriptSource::Unavailable,
-            language: None,
-            warnings: vec!["Subtitle retrieval skipped (no remote YouTube ID or yt-dlp).".to_string()],
-        }
+        (
+            None,
+            crate::input::SubtitleFetchResult {
+                vtt_content: None,
+                source: TranscriptSource::Unavailable,
+                language: None,
+                warnings: vec![
+                    "Subtitle retrieval skipped (no remote YouTube ID or yt-dlp).".to_string(),
+                ],
+            },
+        )
     };
     warnings.extend(sub_result.warnings);
+
+    let mut downloaded_video = false;
+    if let Some(task) = download_task {
+        match task.await {
+            Ok(Ok(path)) => {
+                local_video = Some(path);
+                downloaded_video = true;
+            }
+            Ok(Err(e)) => warnings.push(format!(
+                "Video download failed (continuing without video frames): {e}"
+            )),
+            Err(e) => warnings.push(format!(
+                "Video download task failed (continuing without video frames): {e}"
+            )),
+        }
+    }
+
+    // Probe the downloaded video once network metadata/captions have finished.
+    if downloaded_video {
+        if let Some(ref vpath) = local_video {
+            if tools.ffprobe {
+                emit(&progress_tx, "probe", "Inspecting local video metadata", 40);
+                match probe_local_video(vpath).await {
+                    Ok(p) => local_probe = Some(p),
+                    Err(e) => warnings.push(format!("ffprobe warning: {e}")),
+                }
+            } else {
+                warnings.push("`ffprobe` not found; local video metadata limited.".to_string());
+            }
+        }
+    }
+    if local_video.is_some() && !tools.ffmpeg {
+        warnings.push("`ffmpeg` not found; visual frame extraction skipped.".to_string());
+    }
 
     let cues = if let Some(ref vtt) = sub_result.vtt_content {
         std::fs::write(output_dir.join("transcript.vtt"), vtt)
@@ -195,31 +276,33 @@ pub async fn run_pipeline_with_synthesizer(
 
     // Step 3: Extract, deduplicate, OCR, and classify frames if local video + ffmpeg exist.
     let mut frames = if let (Some(ref vpath), true) = (&local_video, tools.ffmpeg) {
-        emit(&progress_tx, "frames", "Sampling key frames from video", 50);
         let visual_cue_ts: Vec<f64> = cues
             .iter()
             .filter(|c| c.has_visual_cue)
             .map(|c| c.start_secs)
             .collect();
         let cand_dir = work_dir.join("candidates");
-        let candidates = extract_candidate_frames(
+        let images_dir = output_dir.join("images");
+        let (candidate_tx, candidate_rx) = mpsc::channel(8);
+        emit(
+            &progress_tx,
+            "frames",
+            "Extracting, deduplicating, and analyzing candidate frames",
+            58,
+        );
+        let extract = extract_candidate_frames(
             vpath,
             duration_secs,
             &chapters,
             &visual_cue_ts,
             &config,
             &cand_dir,
-        )
-        .await?;
-
-        emit(
-            &progress_tx,
-            "ocr",
-            &format!("Deduplicating {} candidate frames and running OCR", candidates.len()),
-            68,
+            candidate_tx,
         );
-        let images_dir = output_dir.join("images");
-        select_and_classify_frames(candidates, &config, &images_dir).await?
+        let classify = select_and_classify_frame_stream(candidate_rx, &config, &images_dir);
+        let (extract_result, frames_result) = tokio::join!(extract, classify);
+        extract_result?;
+        frames_result?
     } else {
         if local_video.is_none() {
             warnings.push(
@@ -277,7 +360,7 @@ pub async fn run_pipeline_with_synthesizer(
     pack.quality_report_md = render_quality_report_md(&pack.metadata, &pack.qa_report);
 
     write_pack_files(&pack)?;
-    let _ = std::fs::remove_dir_all(&work_dir);
+    drop(_work_dir_guard);
 
     // Delete temporary source video ONLY when owned inside `<output_root>/_videos/` or `_uploads/`.
     if let Some(ref vpath_str) = pack.metadata.local_video_path {

@@ -1,16 +1,18 @@
 use crate::model::{Chapter, FrameInfo, FrameKind, FrameSource, PipelineConfig};
-use crate::ocr::run_ocr;
+use crate::ocr::{preprocess_for_ocr, run_ocr_with_preprocessed};
 use crate::transcript::format_filename_timestamp;
 use anyhow::{anyhow, Context, Result};
 use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage};
 use regex::Regex;
 use std::collections::BTreeMap;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 
 const LOWRES_W: u32 = 320;
 const LOWRES_H: u32 = 180;
@@ -33,8 +35,8 @@ pub fn global_ffmpeg_semaphore() -> Arc<Semaphore> {
 }
 
 /// Low-resolution 0.5s frame sample computed in memory from a single sequential decode pass.
-/// `gray` is populated only for shortlisted candidate indices right before deduplication,
-/// keeping RAM usage minimal (~32 bytes/sample instead of ~58 KB/sample) with identical math.
+/// `gray` is populated only for shortlisted candidate indices from the decode spool right before
+/// deduplication, keeping RAM usage minimal (~32 bytes/sample instead of ~58 KB/sample).
 #[derive(Debug, Clone)]
 pub struct LowResSample {
     pub timestamp_secs: f64,
@@ -53,6 +55,14 @@ pub struct CandidateFrame {
     pub dhash: u64,
     pub fg_score: usize,
     pub chapter_title: Option<String>,
+}
+
+struct LowResSpoolGuard(PathBuf);
+
+impl Drop for LowResSpoolGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Plans target timestamps for chapters, visual cues, and baseline sampling.
@@ -112,9 +122,9 @@ fn source_priority(src: FrameSource) -> u8 {
     }
 }
 
-/// Runs a single sequential low-res decode (`2 fps`, `320x180` gray) piped via stdout (zero temp disk)
-/// and FFmpeg scene-change detection in parallel, then selects settled + complete peaks and
-/// re-extracts only the chosen timestamps at full `1280px` resolution using the global FFmpeg semaphore.
+/// Runs a single sequential low-res decode (`2 fps`, `320x180` gray) and scene-change detection,
+/// then selects settled + complete peaks and re-extracts only the chosen timestamps at full
+/// `1280px` resolution using the global FFmpeg semaphore.
 pub async fn extract_candidate_frames(
     video_path: &Path,
     duration_secs: f64,
@@ -122,16 +132,16 @@ pub async fn extract_candidate_frames(
     visual_cue_timestamps: &[f64],
     config: &PipelineConfig,
     work_dir: &Path,
-) -> Result<Vec<CandidateFrame>> {
+    candidate_tx: mpsc::Sender<CandidateFrame>,
+) -> Result<()> {
     std::fs::create_dir_all(work_dir).context("Failed to create frame work dir")?;
 
-    let (samples_res, scene_ts) = tokio::join!(
-        decode_lowres_stream(video_path),
-        detect_scene_changes(video_path, config.scene_threshold),
-    );
-    let mut samples = samples_res?;
+    let spool_path = work_dir.join(format!("lowres_frames_{}.raw", uuid::Uuid::new_v4()));
+    let _spool_guard = LowResSpoolGuard(spool_path.clone());
+    let (mut samples, scene_ts) =
+        decode_lowres_stream(video_path, config.scene_threshold, &spool_path).await?;
     if samples.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     // 1. Collect Peak-Before-Shift cluster peaks across the 0.5s timeline.
@@ -187,10 +197,10 @@ pub async fn extract_candidate_frames(
         }
     }
 
-    // 5. Populate low-res gray buffers ONLY for shortlisted indices (typically ~80-150 frames
-    // instead of thousands), then deduplicate via dHash + exact pixel-diff + superset check.
+    // 5. Read low-res gray buffers from the sequential decode spool ONLY for shortlisted indices,
+    // then deduplicate via dHash + exact pixel-diff + superset check.
     let chosen_indices: Vec<usize> = chosen.keys().copied().collect();
-    populate_chosen_grays(video_path, &mut samples, &chosen_indices).await;
+    populate_chosen_grays(&spool_path, &mut samples, &chosen_indices).await?;
 
     let kept_indices = deduplicate_keeping_most_complete(
         &samples,
@@ -201,7 +211,7 @@ pub async fn extract_candidate_frames(
 
     // 6. Targeted HD re-extraction ONLY for the chosen timestamps (global FFmpeg semaphore).
     let sem = global_ffmpeg_semaphore();
-    let mut handles = Vec::with_capacity(kept_indices.len());
+    let mut handles = JoinSet::new();
 
     for (idx, src) in kept_indices {
         let sample = &samples[idx];
@@ -214,119 +224,147 @@ pub async fn extract_candidate_frames(
         let vpath = video_path.to_path_buf();
         let ts_ms = (ts * 1000.0).round() as u64;
         let out_path = work_dir.join(format!("hd_{ts_ms:08}.png"));
+        let tx = candidate_tx.clone();
 
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
+        handles.spawn(async move {
             let ts_arg = format!("{ts:.3}");
             let output = Command::new("ffmpeg")
+                .kill_on_drop(true)
                 .args(["-hide_banner", "-loglevel", "error", "-ss", &ts_arg, "-i"])
                 .arg(&vpath)
                 .args(["-frames:v", "1", "-vf", "scale=1280:-2", "-y"])
                 .arg(&out_path)
                 .output()
                 .await;
+            drop(permit);
 
-            match output {
-                Ok(out) if out.status.success() && out_path.exists() => Some(CandidateFrame {
-                    timestamp_secs: ts,
-                    source: src,
-                    path: out_path,
-                    dhash,
-                    fg_score,
-                    chapter_title: ch_title,
-                }),
-                _ => None,
+            if let Ok(out) = output {
+                if out.status.success() && out_path.exists() {
+                    tx.send(CandidateFrame {
+                        timestamp_secs: ts,
+                        source: src,
+                        path: out_path,
+                        dhash,
+                        fg_score,
+                        chapter_title: ch_title,
+                    })
+                    .await
+                    .context("Frame classifier stopped before extraction finished")?;
+                }
             }
-        }));
+            Ok::<(), anyhow::Error>(())
+        });
     }
+    drop(candidate_tx);
 
-    let mut candidates = Vec::new();
-    for h in handles {
-        if let Ok(Some(c)) = h.await {
-            candidates.push(c);
+    while let Some(result) = handles.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(error) => return Err(anyhow!("HD frame extraction task failed: {error}")),
         }
     }
-    candidates.sort_by(|a, b| a.timestamp_secs.total_cmp(&b.timestamp_secs));
-    Ok(candidates)
+    Ok(())
 }
 
-/// Fetches 320×180 grayscale buffers only for shortlisted candidate indices using the global FFmpeg semaphore.
-async fn populate_chosen_grays(video_path: &Path, samples: &mut [LowResSample], indices: &[usize]) {
-    let sem = global_ffmpeg_semaphore();
-    let mut handles = Vec::with_capacity(indices.len());
+/// Reads 320×180 grayscale buffers for shortlisted indices from the sequential decode spool.
+async fn populate_chosen_grays(
+    spool_path: &Path,
+    samples: &mut [LowResSample],
+    indices: &[usize],
+) -> Result<()> {
+    let mut spool = tokio::fs::File::open(spool_path).await.with_context(|| {
+        format!(
+            "Failed to open low-res frame spool {}",
+            spool_path.display()
+        )
+    })?;
 
     for &idx in indices {
-        let Some(sample) = samples.get(idx) else {
-            continue;
-        };
-        let ts = sample.timestamp_secs;
-        let vpath = video_path.to_path_buf();
-        let permit = match sem.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            let ts_arg = format!("{ts:.3}");
-            let out = Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-ss", &ts_arg, "-i"])
-                .arg(&vpath)
-                .args([
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=320:180,format=gray",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "gray",
-                    "pipe:1",
-                ])
-                .output()
-                .await
-                .ok()?;
-            if !out.status.success() || out.stdout.len() < LOWRES_BYTES {
-                return None;
-            }
-            let raw = out.stdout[..LOWRES_BYTES].to_vec();
-            let gray = GrayImage::from_raw(LOWRES_W, LOWRES_H, raw)?;
-            Some((idx, gray))
-        }));
+        let sample = samples
+            .get_mut(idx)
+            .ok_or_else(|| anyhow!("Low-res frame index {idx} is out of bounds"))?;
+        let offset = u64::try_from(idx)
+            .ok()
+            .and_then(|i| i.checked_mul(LOWRES_BYTES as u64))
+            .ok_or_else(|| anyhow!("Low-res frame offset overflow for index {idx}"))?;
+        spool
+            .seek(SeekFrom::Start(offset))
+            .await
+            .with_context(|| format!("Failed to seek to low-res frame {idx}"))?;
+
+        let mut raw = vec![0; LOWRES_BYTES];
+        spool
+            .read_exact(&mut raw)
+            .await
+            .with_context(|| format!("Failed to read low-res frame {idx}"))?;
+        sample.gray = Some(
+            GrayImage::from_raw(LOWRES_W, LOWRES_H, raw)
+                .ok_or_else(|| anyhow!("Invalid low-res gray buffer for frame {idx}"))?,
+        );
     }
 
-    for h in handles {
-        if let Ok(Some((idx, gray))) = h.await {
-            if let Some(s) = samples.get_mut(idx) {
-                s.gray = Some(gray);
-            }
-        }
-    }
+    Ok(())
 }
 
-/// Decodes video once at `2 fps` (`320x180` grayscale) piped directly into memory.
-/// Only keeps the previous frame's `GrayImage` in RAM (>95% less memory for long videos).
-async fn decode_lowres_stream(video_path: &Path) -> Result<Vec<LowResSample>> {
+/// Decodes video once at `2 fps` (`320x180` grayscale) while detecting scene changes.
+/// Low-res frames are piped directly into memory and written to a spool; only the previous
+/// frame's `GrayImage` is retained while computing samples (>95% less memory for long videos).
+async fn decode_lowres_stream(
+    video_path: &Path,
+    scene_threshold: f64,
+    spool_path: &Path,
+) -> Result<(Vec<LowResSample>, Vec<f64>)> {
     let _permit = global_ffmpeg_semaphore().acquire_owned().await?;
+    let mut spool = tokio::fs::File::create(spool_path).await.with_context(|| {
+        format!(
+            "Failed to create low-res frame spool {}",
+            spool_path.display()
+        )
+    })?;
+    let filter_complex = format!(
+        "[0:v]split=2[lowres_in][scene_in];\
+         [lowres_in]fps=2,scale=320:180,format=gray[lowres];\
+         [scene_in]scale=320:-2,select='gt(scene,{scene_threshold:.2})',showinfo[scene]"
+    );
     let mut child = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .kill_on_drop(true)
+        .args(["-hide_banner", "-loglevel", "info", "-i"])
         .arg(video_path)
         .args([
-            "-vf",
-            "fps=2,scale=320:180,format=gray",
+            "-filter_complex",
+            &filter_complex,
+            "-map",
+            "[lowres]",
             "-f",
             "rawvideo",
             "-pix_fmt",
             "gray",
             "pipe:1",
+            "-map",
+            "[scene]",
+            "-f",
+            "null",
+            "-",
         ])
         .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
-        .context("Failed to spawn ffmpeg for low-res streaming pass")?;
+        .context("Failed to spawn ffmpeg for low-res and scene-detection pass")?;
 
     let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| anyhow!("Failed to capture ffmpeg stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("Failed to capture ffmpeg stderr"))?;
+    let stderr_task = tokio::spawn(async move {
+        let mut output = Vec::new();
+        stderr.read_to_end(&mut output).await?;
+        Ok::<_, std::io::Error>(output)
+    });
 
     let mut samples = Vec::new();
     let mut prev_gray: Option<GrayImage> = None;
@@ -346,6 +384,10 @@ async fn decode_lowres_stream(video_path: &Path) -> Result<Vec<LowResSample>> {
             break;
         }
 
+        spool
+            .write_all(&buf)
+            .await
+            .context("Failed to write low-res frame spool")?;
         let gray = GrayImage::from_raw(LOWRES_W, LOWRES_H, buf.clone())
             .ok_or_else(|| anyhow!("Invalid low-res gray buffer"))?;
         let dhash = compute_dhash_main_canvas_gray(&gray);
@@ -367,31 +409,18 @@ async fn decode_lowres_stream(video_path: &Path) -> Result<Vec<LowResSample>> {
     }
 
     let status = child.wait().await?;
+    spool
+        .flush()
+        .await
+        .context("Failed to flush low-res frame spool")?;
+    drop(spool);
     if !status.success() && samples.is_empty() {
         return Err(anyhow!("ffmpeg low-res stream exited with status {status}"));
     }
 
-    Ok(samples)
-}
-
-/// Runs FFmpeg's `select='gt(scene,threshold)'` filter to find major visual transitions.
-async fn detect_scene_changes(video_path: &Path, threshold: f64) -> Vec<f64> {
-    let Ok(_permit) = global_ffmpeg_semaphore().acquire_owned().await else {
-        return Vec::new();
-    };
-    let vf = format!("scale=320:-2,select='gt(scene,{threshold:.2})',showinfo");
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "info", "-i"])
-        .arg(video_path)
-        .args(["-vf", &vf, "-f", "null", "-"])
-        .output()
-        .await;
-
-    let Ok(out) = output else {
-        return Vec::new();
-    };
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    parse_showinfo_timestamps(&stderr)
+    let stderr = stderr_task.await??;
+    let scene_timestamps = parse_showinfo_timestamps(&String::from_utf8_lossy(&stderr));
+    Ok((samples, scene_timestamps))
 }
 
 /// Parses `pts_time:<seconds>` entries emitted by FFmpeg's `showinfo` filter.
@@ -739,28 +768,63 @@ pub async fn select_and_classify_frames(
     config: &PipelineConfig,
     images_dir: &Path,
 ) -> Result<Vec<FrameInfo>> {
+    let (candidate_tx, candidate_rx) = mpsc::channel(candidates.len().max(1));
+    for candidate in candidates {
+        candidate_tx
+            .send(candidate)
+            .await
+            .map_err(|_| anyhow!("Failed to queue candidate frame for classification"))?;
+    }
+    drop(candidate_tx);
+    select_and_classify_frame_stream(candidate_rx, config, images_dir).await
+}
+
+/// Runs OCR and classification as each extracted HD frame becomes available.
+pub async fn select_and_classify_frame_stream(
+    mut candidate_rx: mpsc::Receiver<CandidateFrame>,
+    config: &PipelineConfig,
+    images_dir: &Path,
+) -> Result<Vec<FrameInfo>> {
     std::fs::create_dir_all(images_dir).context("Failed to create images directory")?;
 
     let sem = Arc::new(Semaphore::new(8));
-    let mut analyzed = Vec::with_capacity(candidates.len());
-    let mut tasks = Vec::with_capacity(candidates.len());
+    let mut analyzed = Vec::new();
+    let mut tasks = JoinSet::new();
 
-    for cand in candidates {
+    while let Some(cand) = candidate_rx.recv().await {
         let permit = sem.clone().acquire_owned().await?;
         let do_ocr = config.run_ocr;
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permit;
-            let ocr = run_ocr(&cand.path, do_ocr).await;
-            let kind = classify_frame(&cand.path, &ocr.text);
+            let prep_path = cand.path.clone();
+            let (temp_pre, visual_stats) = tokio::task::spawn_blocking(move || {
+                let image = image::open(&prep_path).ok();
+                let temp_pre = if do_ocr {
+                    image
+                        .as_ref()
+                        .and_then(|img| preprocess_for_ocr(&prep_path, img))
+                } else {
+                    None
+                };
+                let visual_stats = image.as_ref().map(sample_visual_stats);
+                (temp_pre, visual_stats)
+            })
+            .await
+            .unwrap_or((None, None));
+            let ocr = run_ocr_with_preprocessed(&cand.path, temp_pre, do_ocr).await;
+            let kind =
+                classify_frame_with_stats(visual_stats.unwrap_or((0.0, 0.0, 0.0)), &ocr.text);
             (cand, ocr, kind)
-        }));
+        });
     }
 
-    for t in tasks {
-        if let Ok(item) = t.await {
-            analyzed.push(item);
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(item) => analyzed.push(item),
+            Err(error) => return Err(anyhow!("Frame OCR/classification task failed: {error}")),
         }
     }
+    analyzed.sort_by(|a, b| a.0.timestamp_secs.total_cmp(&b.0.timestamp_secs));
 
     let mut kept_indices = Vec::new();
     for (idx, (cand, ocr, kind)) in analyzed.iter().enumerate() {
@@ -790,8 +854,13 @@ pub async fn select_and_classify_frames(
         let filename = format!("{ts_slug}-{}-{label_slug}.png", kind.as_str());
         let dest = images_dir.join(&filename);
         if std::fs::rename(&cand.path, &dest).is_err() {
-            std::fs::copy(&cand.path, &dest)
-                .with_context(|| format!("Failed to save frame PNG to {}", dest.display()))?;
+            std::fs::copy(&cand.path, &dest).with_context(|| {
+                format!(
+                    "Failed to save frame PNG from {} to {}",
+                    cand.path.display(),
+                    dest.display()
+                )
+            })?;
             let _ = std::fs::remove_file(&cand.path);
         }
 
@@ -818,6 +887,20 @@ pub async fn select_and_classify_frames(
 /// Classifies a frame into `Code`, `Table`, `Diagram`, `Whiteboard`, `Slide`, or `LowValue`
 /// using pixel statistics and OCR cues.
 pub fn classify_frame(image_path: &Path, ocr_text: &str) -> FrameKind {
+    let Ok(img) = image::open(image_path) else {
+        return classify_frame_with_stats((0.0, 0.0, 0.0), ocr_text);
+    };
+    classify_frame_with_image(&img, ocr_text)
+}
+
+fn classify_frame_with_image(img: &DynamicImage, ocr_text: &str) -> FrameKind {
+    classify_frame_with_stats(sample_visual_stats(img), ocr_text)
+}
+
+fn classify_frame_with_stats(
+    (bright_ratio, dark_ratio, edge_density): (f64, f64, f64),
+    ocr_text: &str,
+) -> FrameKind {
     let text_lower = ocr_text.to_ascii_lowercase();
     let code_signals = [
         "public class",
@@ -841,8 +924,6 @@ pub fn classify_frame(image_path: &Path, ocr_text: &str) -> FrameKind {
     if code_hits >= 2 {
         return FrameKind::Code;
     }
-
-    let (bright_ratio, dark_ratio, edge_density) = sample_visual_stats(image_path);
 
     let line_count = ocr_text.lines().count();
     let pipe_lines = ocr_text.lines().filter(|l| l.contains('|')).count();
@@ -882,10 +963,7 @@ pub fn classify_frame(image_path: &Path, ocr_text: &str) -> FrameKind {
     FrameKind::LowValue
 }
 
-fn sample_visual_stats(image_path: &Path) -> (f64, f64, f64) {
-    let Ok(img) = image::open(image_path) else {
-        return (0.0, 0.0, 0.0);
-    };
+fn sample_visual_stats(img: &DynamicImage) -> (f64, f64, f64) {
     let small = img.resize_exact(160, 90, FilterType::Nearest).to_luma8();
     let (w, h) = small.dimensions();
     let total = (w * h) as f64;
@@ -1022,5 +1100,42 @@ mod tests {
         let log = "[Parsed_showinfo_2 @ 0x1] n:0 pts:120 pts_time:12.500 pos:123\n\
                    [Parsed_showinfo_2 @ 0x1] n:1 pts:450 pts_time:45.250 pos:456\n";
         assert_eq!(parse_showinfo_timestamps(log), vec![12.5, 45.25]);
+    }
+
+    #[tokio::test]
+    async fn populates_chosen_grays_from_spool_offsets() {
+        let spool_path = std::env::temp_dir().join(format!(
+            "justnotes-lowres-test-{}.raw",
+            uuid::Uuid::new_v4()
+        ));
+        let _spool_guard = LowResSpoolGuard(spool_path.clone());
+
+        let mut spool = vec![7; LOWRES_BYTES];
+        spool.extend(vec![42; LOWRES_BYTES]);
+        std::fs::write(&spool_path, spool).unwrap();
+
+        let mut samples = vec![
+            LowResSample {
+                timestamp_secs: 0.0,
+                dhash: 0,
+                fg_score: 0,
+                diff_from_prev: 0.0,
+                gray: None,
+            },
+            LowResSample {
+                timestamp_secs: 0.5,
+                dhash: 0,
+                fg_score: 0,
+                diff_from_prev: 0.0,
+                gray: None,
+            },
+        ];
+
+        populate_chosen_grays(&spool_path, &mut samples, &[1])
+            .await
+            .unwrap();
+
+        assert!(samples[0].gray.is_none());
+        assert_eq!(samples[1].gray.as_ref().unwrap().get_pixel(0, 0).0, [42]);
     }
 }

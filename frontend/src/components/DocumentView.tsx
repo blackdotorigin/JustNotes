@@ -61,6 +61,21 @@ function formatDuration(secs: number): string {
     : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function removeDuplicateTitleHeading(markdown: string, title: string): string {
+  const lines = markdown.split("\n");
+  const firstContentLine = lines.findIndex((line) => line.trim().length > 0);
+  if (firstContentLine < 0) return markdown;
+
+  const heading = lines[firstContentLine].match(/^ {0,3}#\s+(.+?)\s*#*\s*$/);
+  if (!heading || heading[1].trim().toLowerCase() !== title.trim().toLowerCase()) {
+    return markdown;
+  }
+
+  lines.splice(firstContentLine, 1);
+  while (lines[0]?.trim() === "") lines.shift();
+  return lines.join("\n");
+}
+
 export const DocumentView: React.FC<Props> = ({
   pack,
   allItems,
@@ -241,6 +256,10 @@ export const DocumentView: React.FC<Props> = ({
   };
 
   const activeSection: DocSection = pack.is_custom_note ? "notes" : docSection;
+  const renderedMarkdown = removeDuplicateTitleHeading(
+    drafts[activeSection],
+    title,
+  );
   const cleanedCount = pack.frames.filter((f) => f.ai_cleaned && f.raw_ocr_text).length;
   const isAiEnhanced = pack.metadata.status === "ai_enhanced";
 
@@ -260,7 +279,7 @@ export const DocumentView: React.FC<Props> = ({
           )}
           <div className="breadcrumbs">
             <span className="breadcrumb-group">
-              {pack.is_custom_note ? "Notes" : "Video Packs"}
+              Notes
             </span>
             <span className="breadcrumb-sep">/</span>
             <span className="breadcrumb-title">{title}</span>
@@ -268,22 +287,6 @@ export const DocumentView: React.FC<Props> = ({
         </div>
 
         <div className="topbar-right">
-          {!pack.is_custom_note && (
-            <button
-              type="button"
-              className="ai-clean-btn"
-              onClick={() => void handleCleanWithAi()}
-              disabled={cleaning}
-              title={
-                aiConfigured
-                  ? "Generate clean textbook notes, code & diagrams in one AI request"
-                  : "Connect a personal AI to generate clean notes"
-              }
-            >
-              {cleaning ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-              {cleaning ? "Generating Notes..." : isAiEnhanced ? "Regenerate AI Notes" : "Generate Clean Notes"}
-            </button>
-          )}
           {saveState !== "idle" && (
             <span className={`save-indicator ${saveState}`}>
               {saveState === "saving" && "Saving..."}
@@ -296,46 +299,63 @@ export const DocumentView: React.FC<Props> = ({
             </span>
           )}
 
-          <div className="segmented" role="tablist" aria-label="Editor mode">
-            <button
-              type="button"
-              className={`seg-btn ${mode === "read" ? "active" : ""}`}
-              onClick={() => setMode("read")}
-            >
-              <Eye size={13} /> Read
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${mode === "edit" ? "active" : ""}`}
-              onClick={() => setMode("edit")}
-            >
-              <Pencil size={13} /> Edit
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${mode === "split" ? "active" : ""}`}
-              onClick={() => setMode("split")}
-            >
-              <Columns2 size={13} /> Split
-            </button>
+          <div className="doc-toolbar-group">
+            <div className="segmented" role="tablist" aria-label="Editor mode">
+              <button
+                type="button"
+                className={`seg-btn ${mode === "read" ? "active" : ""}`}
+                onClick={() => setMode("read")}
+              >
+                <Eye size={13} /> Read
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${mode === "edit" ? "active" : ""}`}
+                onClick={() => setMode("edit")}
+              >
+                <Pencil size={13} /> Edit
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${mode === "split" ? "active" : ""}`}
+                onClick={() => setMode("split")}
+              >
+                <Columns2 size={13} /> Split
+              </button>
+            </div>
+
+            <div className="doc-toolbar-actions" aria-label="Note actions">
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={handleCopyMd}
+                title="Copy Markdown"
+                aria-label="Copy Markdown"
+              >
+                {copiedMd ? <Check size={15} /> : <Copy size={15} />}
+              </button>
+
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={handleDownloadMd}
+                title="Download Markdown"
+                aria-label="Download Markdown"
+              >
+                <Download size={15} />
+              </button>
+
+              <button
+                type="button"
+                className="icon-btn danger"
+                onClick={() => onDelete(pack.metadata.video_id)}
+                title={pack.is_custom_note ? "Delete note" : "Delete study pack"}
+                aria-label={pack.is_custom_note ? "Delete note" : "Delete study pack"}
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
           </div>
-
-          <button type="button" className="icon-btn" onClick={handleCopyMd} title="Copy Markdown">
-            {copiedMd ? <Check size={15} /> : <Copy size={15} />}
-          </button>
-
-          <button type="button" className="icon-btn" onClick={handleDownloadMd} title="Download .md">
-            <Download size={15} />
-          </button>
-
-          <button
-            type="button"
-            className="icon-btn danger"
-            onClick={() => onDelete(pack.metadata.video_id)}
-            title={pack.is_custom_note ? "Delete note" : "Delete study pack"}
-          >
-            <Trash2 size={15} />
-          </button>
         </div>
       </header>
 
@@ -359,7 +379,6 @@ export const DocumentView: React.FC<Props> = ({
                 <span className="meta-pill">
                   <BookOpen size={12} /> Markdown Note
                 </span>
-                <span className="meta-pill">Cached locally</span>
               </>
             ) : (
               <>
@@ -410,7 +429,9 @@ export const DocumentView: React.FC<Props> = ({
                   <strong>
                     {isAiEnhanced
                       ? "Clean AI Notes Ready"
-                      : "Generate Clean Notes with AI"}
+                      : aiConfigured
+                      ? "Generate Clean Notes with AI"
+                      : "Connect AI to Generate Clean Notes"}
                   </strong>
                   <span>
                     {isAiEnhanced
@@ -433,19 +454,14 @@ export const DocumentView: React.FC<Props> = ({
                 )}
                 <button
                   type="button"
-                  className="subtle-btn"
-                  onClick={onOpenAiSettings}
-                >
-                  {aiConfigured ? "AI Settings" : "Link Personal AI"}
-                </button>
-                <button
-                  type="button"
                   className="accent-btn"
                   onClick={() => void handleCleanWithAi()}
                   disabled={cleaning}
                 >
                   {cleaning ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-                  {cleaning
+                  {!aiConfigured
+                    ? "Connect AI"
+                    : cleaning
                     ? "Generating..."
                     : isAiEnhanced
                     ? "Regenerate Notes"
@@ -487,7 +503,7 @@ export const DocumentView: React.FC<Props> = ({
             <>
               {mode === "read" && (
                 <MarkdownRenderer
-                  markdown={drafts[activeSection]}
+                  markdown={renderedMarkdown}
                   videoId={pack.metadata.video_id}
                   isCustomNote={pack.is_custom_note}
                   allItems={allItems}
@@ -516,7 +532,7 @@ export const DocumentView: React.FC<Props> = ({
                   />
                   <div className="split-preview-pane">
                     <MarkdownRenderer
-                      markdown={drafts[activeSection]}
+                      markdown={renderedMarkdown}
                       videoId={pack.metadata.video_id}
                       isCustomNote={pack.is_custom_note}
                       allItems={allItems}

@@ -32,11 +32,14 @@ function transformWikiLinks(md: string): string {
         .split(/(`[^`]*`)/g)
         .map((chunk, idx) => {
           if (idx % 2 === 1) return chunk;
-          return chunk.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, rawTarget, rawLabel) => {
-            const target = String(rawTarget).trim();
-            const label = String(rawLabel ?? rawTarget).trim();
-            return `[${label}](${WIKI_PREFIX}${encodeURIComponent(target)})`;
-          });
+          return chunk.replace(
+            /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
+            (_, rawTarget, rawLabel) => {
+              const target = String(rawTarget).trim();
+              const label = String(rawLabel ?? rawTarget).trim();
+              return `[${label}](${WIKI_PREFIX}${encodeURIComponent(target)})`;
+            }
+          );
         })
         .join("");
     })

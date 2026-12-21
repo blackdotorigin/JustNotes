@@ -24,7 +24,7 @@ pub fn global_tesseract_semaphore() -> Arc<Semaphore> {
         .clone()
 }
 
-/// Removes temporary OCR PNG files even if a task panics, times out, or is cancelled.
+/// Removes temporary OCR images even if a task panics, times out, or is cancelled.
 struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {
@@ -55,7 +55,11 @@ static TESS_LANG_ARG: OnceCell<String> = OnceCell::const_new();
 async fn resolve_tess_lang() -> &'static str {
     TESS_LANG_ARG
         .get_or_init(|| async {
-            let out = Command::new("tesseract").arg("--list-langs").output().await;
+            let out = Command::new("tesseract")
+                .kill_on_drop(true)
+                .arg("--list-langs")
+                .output()
+                .await;
             if let Ok(o) = out {
                 let text = String::from_utf8_lossy(&o.stdout);
                 if text.lines().any(|l| l.trim() == "hin") {
@@ -75,14 +79,47 @@ async fn resolve_tess_lang() -> &'static str {
 /// - Automatic `eng+hin` language selection when `tesseract-ocr-hin` is installed
 pub async fn run_ocr(image_path: &Path, enabled: bool) -> OcrResult {
     if !enabled {
-        return OcrResult {
-            text: String::new(),
-            confidence_note: Some("OCR disabled by configuration.".to_string()),
-            mean_confidence: None,
-        };
+        return ocr_disabled_result();
+    }
+    let path = image_path.to_path_buf();
+    let temp_pre = tokio::task::spawn_blocking(move || {
+        let image = image::open(&path).ok()?;
+        preprocess_for_ocr(&path, &image)
+    })
+    .await
+    .ok()
+    .flatten();
+    run_ocr_with_preprocessed(image_path, temp_pre, enabled).await
+}
+
+pub async fn run_ocr_with_image(
+    image_path: &Path,
+    image: &DynamicImage,
+    enabled: bool,
+) -> OcrResult {
+    if !enabled {
+        return ocr_disabled_result();
+    }
+    let path = image_path.to_path_buf();
+    let image = image.clone();
+    let temp_pre = tokio::task::spawn_blocking(move || preprocess_for_ocr(&path, &image))
+        .await
+        .ok()
+        .flatten();
+    run_ocr_with_preprocessed(image_path, temp_pre, enabled).await
+}
+
+pub(crate) async fn run_ocr_with_preprocessed(
+    image_path: &Path,
+    preprocessed_path: Option<PathBuf>,
+    enabled: bool,
+) -> OcrResult {
+    if !enabled {
+        let _guard = preprocessed_path.map(TempFileGuard);
+        return ocr_disabled_result();
     }
 
-    let temp_pre = preprocess_for_ocr(image_path).map(TempFileGuard);
+    let temp_pre = preprocessed_path.map(TempFileGuard);
     let ocr_target = temp_pre
         .as_ref()
         .map(|g| g.0.as_path())
@@ -138,10 +175,19 @@ async fn run_tesseract_tsv(
         .map_err(|e| format!("Tesseract semaphore closed: {e}"))?;
 
     let fut = Command::new("tesseract")
+        .kill_on_drop(true)
         .env("OMP_THREAD_LIMIT", "1")
         .arg(image_path)
         .arg("stdout")
-        .args(["-l", lang, "--psm", psm, "-c", "preserve_interword_spaces=1", "tsv"])
+        .args([
+            "-l",
+            lang,
+            "--psm",
+            psm,
+            "-c",
+            "preserve_interword_spaces=1",
+            "tsv",
+        ])
         .output();
 
     let output = tokio::time::timeout(Duration::from_secs(15), fut)
@@ -254,20 +300,30 @@ pub fn parse_tsv_output(tsv: &str) -> TsvParseResult {
     }
 }
 
-fn preprocess_for_ocr(image_path: &Path) -> Option<PathBuf> {
-    let img = image::open(image_path).ok()?;
-    let preprocessed = prepare_ocr_image(&img);
+fn ocr_disabled_result() -> OcrResult {
+    OcrResult {
+        text: String::new(),
+        confidence_note: Some("OCR disabled by configuration.".to_string()),
+        mean_confidence: None,
+    }
+}
+
+pub(crate) fn preprocess_for_ocr(image_path: &Path, image: &DynamicImage) -> Option<PathBuf> {
+    let preprocessed = prepare_ocr_image(image);
 
     let stem = image_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("frame");
     let tmp_path = std::env::temp_dir().join(format!(
-        "justnotes_ocr_{stem}_{}_{}.png",
+        "justnotes_ocr_{stem}_{}_{}.pgm",
         std::process::id(),
         Uuid::new_v4().simple()
     ));
-    preprocessed.save(&tmp_path).ok()?;
+    let (width, height) = preprocessed.dimensions();
+    let mut pgm = format!("P5\n{width} {height}\n255\n").into_bytes();
+    pgm.extend_from_slice(preprocessed.as_raw());
+    std::fs::write(&tmp_path, pgm).ok()?;
     Some(tmp_path)
 }
 
@@ -406,6 +462,21 @@ mod tests {
         assert!(parsed.text.contains("class Sample:"));
         assert!(parsed.text.contains("    def __init__(self):"));
         assert!(parsed.mean_confidence > 90.0);
+    }
+
+    #[test]
+    fn writes_preprocessed_ocr_pixels_as_binary_pgm() {
+        let image = DynamicImage::ImageLuma8(GrayImage::from_pixel(20, 10, Luma([32])));
+        let source_path = Path::new("frame.png");
+        let temp_path = preprocess_for_ocr(source_path, &image).unwrap();
+        let _guard = TempFileGuard(temp_path.clone());
+
+        assert_eq!(temp_path.extension().and_then(|ext| ext.to_str()), Some("pgm"));
+        let bytes = std::fs::read(&temp_path).unwrap();
+        let prepared = prepare_ocr_image(&image);
+        let header = format!("P5\n{} {}\n255\n", prepared.width(), prepared.height());
+        assert!(bytes.starts_with(header.as_bytes()));
+        assert_eq!(&bytes[header.len()..], prepared.as_raw());
     }
 
     #[test]

@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
+  CalendarDays,
   FileText,
+  Loader2,
   LogOut,
   Palette,
   PanelLeftClose,
@@ -9,6 +12,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   UploadCloud,
@@ -18,6 +22,7 @@ import {
 import {
   createJob,
   createNote,
+  cancelJob,
   deletePack,
   fetchAiSettings,
   fetchCurrentUser,
@@ -38,8 +43,10 @@ import {
 import { AdminModal } from "./components/AdminModal";
 import { AiSettingsModal } from "./components/AiSettingsModal";
 import { AuthPage } from "./components/AuthPage";
+import { CalendarView } from "./components/CalendarView";
 import { DocumentView } from "./components/DocumentView";
 import { ImportModal } from "./components/ImportModal";
+import { getModelTierById, readSavedModelTier, type ModelTierId } from "./lib/modelTiers";
 import type {
   AiSettings,
   AuthUser,
@@ -66,6 +73,41 @@ function extractTitleFromMarkdown(content: string, filename: string): string {
     .trim() || "Imported Note";
 }
 
+const DISMISSED_JOBS_KEY_PREFIX = "justnotes-dismissed-jobs-v1:";
+
+function readDismissedJobs(userId: string): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(`${DISMISSED_JOBS_KEY_PREFIX}${userId}`);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((item): item is string => typeof item === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function writeDismissedJobs(userId: string, ids: Set<string>): void {
+  try {
+    const list = Array.from(ids).slice(-100);
+    window.localStorage.setItem(`${DISMISSED_JOBS_KEY_PREFIX}${userId}`, JSON.stringify(list));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function formatJobTitle(input: string): string {
+  const trimmed = input.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : trimmed;
+}
+
+function isServerPath(input: string): boolean {
+  return !/^https?:\/\//i.test(input.trim()) && /[\\/]/.test(input);
+}
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeId>(() => {
     const saved = window.localStorage.getItem("justnotes-theme") as ThemeId | null;
@@ -81,21 +123,34 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    window.matchMedia("(min-width: 701px)").matches
+  );
+  const [activeView, setActiveView] = useState<"workspace" | "calendar">("workspace");
   const [search, setSearch] = useState("");
   const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(() => new Set());
+  const [cancellingJobs, setCancellingJobs] = useState<Set<string>>(() => new Set());
+  const [jobActionError, setJobActionError] = useState<string | null>(null);
   const [packs, setPacks] = useState<PackSummary[]>([]);
   const [selectedPack, setSelectedPack] = useState<PackDetail | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [importTab, setImportTab] = useState<"youtube" | "upload">("upload");
   const [aiOpen, setAiOpen] = useState(false);
   const [aiSettings, setAiSettings] = useState<AiSettings | null>(null);
+  const [modelTier, setModelTier] = useState<ModelTierId>(() => readSavedModelTier() ?? "medium");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const dragDepth = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const closeMobileSidebar = () => {
+    if (window.matchMedia("(max-width: 700px)").matches) {
+      setSidebarOpen(false);
+    }
+  };
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -109,8 +164,12 @@ export const App: React.FC = () => {
 
   const clearWorkspaceState = useCallback(() => {
     setJobs([]);
+    setDismissedJobIds(new Set());
+    setCancellingJobs(new Set());
+    setJobActionError(null);
     setPacks([]);
     setSelectedPack(null);
+    setActiveView("workspace");
     setAiSettings(null);
     setImportOpen(false);
     setAiOpen(false);
@@ -159,6 +218,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!user) return;
+    setDismissedJobIds(readDismissedJobs(user.id));
     // Instant client-side hydration from IndexedDB before background server sync.
     void getSummariesLocal().then((cached) => {
       if (cached && cached.length > 0) {
@@ -184,6 +244,8 @@ export const App: React.FC = () => {
   };
 
   const handleSelectPack = async (videoId: string) => {
+    setActiveView("workspace");
+    closeMobileSidebar();
     setError(null);
     // Render immediately from client-side IndexedDB cache, then sync fresh copy in background.
     const cached = await getPackLocal(videoId);
@@ -202,6 +264,8 @@ export const App: React.FC = () => {
   };
 
   const handleCreateNote = async (customTitle?: string) => {
+    setActiveView("workspace");
+    closeMobileSidebar();
     const noteTitle = customTitle?.trim() || "Untitled Note";
     try {
       setError(null);
@@ -289,6 +353,33 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleDismissJob = (jobId: string) => {
+    setDismissedJobIds((current) => {
+      const next = new Set(current);
+      next.add(jobId);
+      if (user) writeDismissedJobs(user.id, next);
+      return next;
+    });
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    setJobActionError(null);
+    setCancellingJobs((current) => new Set(current).add(jobId));
+    try {
+      await cancelJob(jobId);
+      await refreshLists();
+    } catch (err) {
+      setJobActionError(err instanceof Error ? err.message : "Failed to stop processing");
+      await refreshLists();
+    } finally {
+      setCancellingJobs((current) => {
+        const next = new Set(current);
+        next.delete(jobId);
+        return next;
+      });
+    }
+  };
+
   const handleDelete = async (id: string) => {
     try {
       setError(null);
@@ -314,8 +405,19 @@ export const App: React.FC = () => {
     );
   }, [packs, search]);
 
-  const customNotes = filtered.filter((p) => p.is_custom_note);
-  const videoPacks = filtered.filter((p) => !p.is_custom_note);
+  const workspaceItems = [
+    ...filtered.filter((item) => item.is_custom_note),
+    ...filtered.filter((item) => !item.is_custom_note),
+  ];
+  const runningJobs = jobs.filter((job) => job.state === "running");
+  const recentJobAlerts = jobs
+    .filter(
+      (job) =>
+        (job.state === "failed" || job.state === "cancelled") &&
+        !dismissedJobIds.has(job.id)
+    )
+    .slice(0, 3);
+  const hasFailedAlert = recentJobAlerts.some((job) => job.state === "failed");
 
   const userInitials = user
     ? user.display_name
@@ -446,6 +548,17 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            className={`sidebar-action-btn ${activeView === "calendar" ? "active" : ""}`}
+            onClick={() => {
+              setActiveView("calendar");
+              closeMobileSidebar();
+            }}
+          >
+            <CalendarDays size={15} />
+            Calendar
+          </button>
+          <button
+            type="button"
             className="sidebar-action-btn"
             onClick={() => fileInputRef.current?.click()}
           >
@@ -483,15 +596,16 @@ export const App: React.FC = () => {
             <span className="sidebar-action-label">
               {aiSettings && (aiSettings.has_api_key || aiSettings.is_local)
                 ? `AI: ${aiSettings.provider}`
-                : "Connect AI"}
+                : aiSettings?.using_internal_ai
+                ? "AI: Pro"
+                : "AI & Model"}
             </span>
-            {aiSettings && (aiSettings.has_api_key || aiSettings.is_local) && (
-              <span
-                className="dot"
-                style={{ marginLeft: "auto" }}
-                title={`Model: ${aiSettings.model}`}
-              />
-            )}
+            <span
+              className="sidebar-tier-chip"
+              title={`On-device model: ${getModelTierById(modelTier).modelName}`}
+            >
+              {getModelTierById(modelTier).label}
+            </span>
           </button>
         </div>
 
@@ -499,101 +613,147 @@ export const App: React.FC = () => {
           <div className="nav-section">
             <div className="nav-section-label">
               <span>Notes</span>
-              <span>{customNotes.length}</span>
+              <span>{workspaceItems.length}</span>
             </div>
-            {customNotes.length === 0 ? (
-              <div className="nav-empty">Drop a .md file or click New note</div>
-            ) : (
-              customNotes.map((note) => (
-                <div
-                  key={note.video_id}
-                  className={`nav-item ${
-                    selectedPack?.metadata.video_id === note.video_id ? "active" : ""
-                  }`}
-                >
-                  <button
-                    type="button"
-                    className="nav-item-main"
-                    onClick={() => void handleSelectPack(note.video_id)}
-                  >
-                    <FileText size={14} style={{ flexShrink: 0 }} />
-                    <span className="nav-item-title">{note.title}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn danger nav-item-del"
-                    onClick={() => void handleDelete(note.video_id)}
-                    title="Delete note"
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="nav-section">
-            <div className="nav-section-label">
-              <span>Video Packs</span>
-              <span>{videoPacks.length}</span>
-            </div>
-            {videoPacks.length === 0 ? (
-              <div className="nav-empty">Import a YouTube lecture</div>
-            ) : (
-              videoPacks.map((pack) => (
-                <div
-                  key={pack.video_id}
-                  className={`nav-item ${
-                    selectedPack?.metadata.video_id === pack.video_id ? "active" : ""
-                  }`}
-                >
-                  <button
-                    type="button"
-                    className="nav-item-main"
-                    onClick={() => void handleSelectPack(pack.video_id)}
-                  >
-                    <Youtube size={14} style={{ flexShrink: 0 }} />
-                    <span className="nav-item-title">{pack.title}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn danger nav-item-del"
-                    onClick={() => void handleDelete(pack.video_id)}
-                    title="Delete study pack"
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-
-        {jobs.length > 0 && (
-          <div className="jobs-tray">
-            {jobs.slice(0, 2).map((job) => (
-              <div key={job.id} className="job-row">
-                <div className="job-row-top">
-                  <span className="job-title">{job.input}</span>
-                  <span>{job.progress.percent}%</span>
-                </div>
-                <div className="progress-track">
-                  <div className="progress-fill" style={{ width: `${job.progress.percent}%` }} />
-                </div>
-                <div className="job-msg">{job.error ? job.error : job.progress.message}</div>
-                {job.video_id && job.state === "completed" && (
-                  <button
-                    type="button"
-                    className="job-open-btn"
-                    onClick={() => void handleSelectPack(job.video_id!)}
-                  >
-                    Open {job.video_id}
-                  </button>
-                )}
+            {workspaceItems.length === 0 ? (
+              <div className="nav-empty">
+                {runningJobs.length > 0
+                  ? "Your finished videos will appear here after processing."
+                  : "Drop a .md file, create a note, or import a video."}
               </div>
-            ))}
+            ) : (
+              workspaceItems.map((item) => (
+                <div
+                  key={item.video_id}
+                  className={`nav-item ${
+                    selectedPack?.metadata.video_id === item.video_id ? "active" : ""
+                  }`}
+                >
+                  <button
+                    type="button"
+                    className="nav-item-main"
+                    onClick={() => void handleSelectPack(item.video_id)}
+                  >
+                    {item.is_custom_note
+                      ? <FileText size={14} style={{ flexShrink: 0 }} />
+                      : <Youtube size={14} style={{ flexShrink: 0 }} />}
+                    <span className="nav-item-title">{item.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn danger nav-item-del"
+                    onClick={() => void handleDelete(item.video_id)}
+                    title={item.is_custom_note ? "Delete note" : "Delete video pack"}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))
+            )}
           </div>
-        )}
+
+          {(runningJobs.length > 0 || jobActionError) && (
+            <div className="jobs-tray" role="region" aria-label="Active video processing">
+              <div className="jobs-tray-heading">
+                <span>
+                  {runningJobs.length > 0
+                    ? <><Loader2 size={13} className="spin" /> Processing</>
+                    : <><AlertCircle size={13} /> Processing issue</>}
+                </span>
+                {runningJobs.length > 0 && <span className="jobs-count">{runningJobs.length}</span>}
+              </div>
+              {jobActionError && <div className="job-action-error" role="alert">{jobActionError}</div>}
+              {runningJobs.map((job) => {
+                const jobTitle = formatJobTitle(job.input);
+                const jobTooltip = isServerPath(job.input) ? jobTitle : job.input;
+                const percent = Number.isFinite(job.progress.percent)
+                  ? Math.min(100, Math.max(0, Math.round(job.progress.percent)))
+                  : 0;
+                return (
+                  <div key={job.id} className="job-row">
+                    <div className="job-row-top">
+                      <span className="job-title" title={jobTooltip}>{jobTitle}</span>
+                      <div className="job-row-actions">
+                        <span className="job-percent">{percent}%</span>
+                        <button
+                          type="button"
+                          className="job-stop-btn"
+                          onClick={() => void handleCancelJob(job.id)}
+                          disabled={cancellingJobs.has(job.id)}
+                          title="Stop processing"
+                          aria-label={`Stop processing ${jobTitle}`}
+                        >
+                          <Square size={12} />
+                          {cancellingJobs.has(job.id) ? "Stopping" : "Stop"}
+                        </button>
+                      </div>
+                    </div>
+                    <div
+                      className="progress-track"
+                      role="progressbar"
+                      aria-label={`Processing ${jobTitle}`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={percent}
+                    >
+                      <div className="progress-fill" style={{ width: `${percent}%` }} />
+                    </div>
+                    <div className="job-msg">{job.progress.message}</div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {recentJobAlerts.length > 0 && (
+            <div
+              className={`jobs-tray ${hasFailedAlert ? "jobs-failed-tray" : "jobs-cancelled-tray"}`}
+              role="region"
+              aria-label="Recent stopped or failed imports"
+            >
+              <div className="jobs-tray-heading">
+                <span>
+                  {hasFailedAlert
+                    ? <><AlertCircle size={13} /> Needs attention</>
+                    : <><Square size={12} /> Stopped</>}
+                </span>
+              </div>
+              {recentJobAlerts.map((job) => {
+                const jobTitle = formatJobTitle(job.input);
+                const jobTooltip = isServerPath(job.input) ? jobTitle : job.input;
+                const isCancelled = job.state === "cancelled";
+                return (
+                  <div
+                    key={job.id}
+                    className={`job-row ${isCancelled ? "cancelled" : "failed"}`}
+                  >
+                    <div className="job-row-top">
+                      <span className="job-title" title={jobTooltip}>{jobTitle}</span>
+                      <div className="job-row-actions">
+                        <span className={isCancelled ? "job-cancelled-label" : "job-failed-label"}>
+                          {isCancelled ? "Stopped" : "Failed"}
+                        </span>
+                        <button
+                          type="button"
+                          className="job-dismiss-btn"
+                          onClick={() => handleDismissJob(job.id)}
+                          title="Dismiss"
+                          aria-label={`Dismiss ${jobTitle}`}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="job-msg">
+                      {isCancelled
+                        ? (job.progress.message || "Stopped by user")
+                        : (job.error || job.progress.message || "Video processing failed.")}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         <div className="sidebar-user-bar">
           <div className="sidebar-user-info">
@@ -629,11 +789,35 @@ export const App: React.FC = () => {
         </div>
       </aside>
 
-      {selectedPack ? (
+      {sidebarOpen && (
+        <button
+          type="button"
+          className="sidebar-mobile-scrim"
+          onClick={() => setSidebarOpen(false)}
+          aria-label="Close navigation"
+        />
+      )}
+
+      {activeView === "calendar" ? (
+        <CalendarView
+          key={user.id}
+          userId={user.id}
+          allItems={packs}
+          sidebarOpen={sidebarOpen}
+          onOpenSidebar={() => setSidebarOpen(true)}
+          onNavigateNote={(id) => {
+            setActiveView("workspace");
+            void handleSelectPack(id);
+          }}
+        />
+      ) : selectedPack ? (
         <DocumentView
           pack={selectedPack}
           allItems={packs}
-          aiConfigured={Boolean(aiSettings && (aiSettings.has_api_key || aiSettings.is_local))}
+          aiConfigured={Boolean(
+            aiSettings &&
+              (aiSettings.has_api_key || aiSettings.is_local || aiSettings.using_internal_ai)
+          )}
           sidebarOpen={sidebarOpen}
           onOpenSidebar={() => setSidebarOpen(true)}
           onOpenAiSettings={() => setAiOpen(true)}
@@ -747,6 +931,7 @@ export const App: React.FC = () => {
         <AiSettingsModal
           onClose={() => setAiOpen(false)}
           onSaved={(saved) => setAiSettings(saved)}
+          onModelTierChange={(tier) => setModelTier(tier)}
         />
       )}
 

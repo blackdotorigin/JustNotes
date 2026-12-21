@@ -4,6 +4,8 @@ import type {
   AiSettings,
   AuthResponse,
   AuthUser,
+  CalendarDay,
+  CalendarResponse,
   CleanOcrStats,
   CreateJobPayload,
   CreateNotePayload,
@@ -67,6 +69,9 @@ function authHeaders(extra?: HeadersInit): Headers {
 
 function parseErrorText(raw: string, status: number): string {
   if (!raw) return `HTTP ${status}`;
+  if (/^\s*<(?:!doctype\s+html|html\b)/i.test(raw)) {
+    return `Unexpected server response (HTTP ${status})`;
+  }
   try {
     const parsed = JSON.parse(raw) as { error?: string };
     if (parsed && typeof parsed.error === "string" && parsed.error.trim()) {
@@ -96,6 +101,16 @@ async function jsonFetch<T>(
       unauthorizedHandler?.();
     }
     throw new HttpError(res.status, message);
+  }
+  const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("/json") && !contentType.includes("+json")) {
+    const text = await res.text();
+    throw new HttpError(
+      res.status,
+      /^\s*<(?:!doctype\s+html|html\b)/i.test(text)
+        ? `Unexpected server response (HTTP ${res.status})`
+        : parseErrorText(text, res.status),
+    );
   }
   return res.json() as Promise<T>;
 }
@@ -194,6 +209,18 @@ export function fetchPacks(): Promise<PackSummary[]> {
   return jsonFetch("/api/packs");
 }
 
+export function fetchCalendar(): Promise<CalendarResponse> {
+  return jsonFetch("/api/calendar");
+}
+
+export function saveCalendarDay(date: string, day: CalendarDay): Promise<{ status: string }> {
+  return jsonFetch(`/api/calendar/${encodeURIComponent(date)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(day)
+  });
+}
+
 export function fetchPackDetail(videoId: string): Promise<PackDetail> {
   return jsonFetch(`/api/packs/${encodeURIComponent(videoId)}`);
 }
@@ -203,6 +230,12 @@ export function createJob(payload: CreateJobPayload): Promise<JobRecord> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
+  });
+}
+
+export function cancelJob(jobId: string): Promise<{ status: string }> {
+  return jsonFetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE"
   });
 }
 

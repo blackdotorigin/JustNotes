@@ -10,7 +10,7 @@ use std::time::Duration;
 const BATCH_SIZE: usize = 8;
 const MAX_COVERED_CONTEXT_LINES: usize = 30;
 const BATCH_TIMEOUT_SECS: u64 = 45;
-const ONE_SHOT_TIMEOUT_SECS: u64 = 90;
+const ONE_SHOT_TIMEOUT_SECS: u64 = 120;
 const MAX_ONE_SHOT_INPUT_CHARS: usize = 110_000;
 const MAX_RETRY_ATTEMPTS: usize = 2;
 
@@ -189,23 +189,26 @@ Return ONLY a valid JSON object mapping each frame_id string to its cleaned new/
 struct HttpErrorInfo {
     status: Option<StatusCode>,
     message: String,
+    retryable_body: bool,
 }
 
 impl HttpErrorInfo {
     fn is_retryable(&self) -> bool {
-        matches!(
-            self.status,
-            Some(
-                StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::BAD_GATEWAY
-                    | StatusCode::GATEWAY_TIMEOUT
+        self.retryable_body
+            || matches!(
+                self.status,
+                Some(
+                    StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::GATEWAY_TIMEOUT
+                )
             )
-        )
     }
 
     fn should_try_model_fallback(&self) -> bool {
-        matches!(self.status, Some(StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST))
+        self.retryable_body
+            || matches!(self.status, Some(StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST))
             || self.message.contains("Timed out")
     }
 }
@@ -234,7 +237,10 @@ pub async fn list_models(client: &Client, config: &AiConfig) -> Result<Vec<Strin
         .await
         .with_context(|| format!("Failed to fetch models from {url}"))?;
     let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let body_text = resp
+        .text()
+        .await
+        .with_context(|| format!("Failed to read response body from {url} (HTTP {status})"))?;
     if !status.is_success() {
         let detail: String = body_text.chars().take(240).collect();
         return Err(anyhow!("Model discovery returned HTTP {status}: {detail}"));
@@ -326,12 +332,39 @@ pub fn pick_best_model(models: &[String], provider: &str, base_url: &str) -> Opt
             "gpt-4o",
         ]
     } else if p == "openrouter" || url.contains("openrouter.ai") {
-        &[
+        let free_only: Vec<&String> = candidates
+            .iter()
+            .copied()
+            .filter(|m| {
+                let low = m.to_ascii_lowercase();
+                low == "openrouter/free" || low.ends_with(":free")
+            })
+            .collect();
+        let pool = if free_only.is_empty() {
+            candidates
+        } else {
+            free_only
+        };
+        for pref in [
+            "openrouter/free",
             "llama-3.3-70b-instruct:free",
             "gemini",
             "qwen",
             ":free",
-        ]
+        ] {
+            if let Some(found) = pool.iter().find(|m| m.eq_ignore_ascii_case(pref)) {
+                return Some((*found).clone());
+            }
+        }
+        for pref in ["gemini", "qwen", "llama", ":free"] {
+            if let Some(found) = pool
+                .iter()
+                .find(|m| m.to_ascii_lowercase().contains(pref))
+            {
+                return Some((*found).clone());
+            }
+        }
+        return pool.first().map(|s| (*s).clone());
     } else {
         &["flash-lite", "flash", "mini", "instruct", "qwen", "llama", "gemma"]
     };
@@ -393,6 +426,7 @@ async fn chat_completion_raw(
         return Err(HttpErrorInfo {
             status: Some(StatusCode::BAD_REQUEST),
             message: "AI base_url and model are required".to_string(),
+            retryable_body: false,
         });
     }
 
@@ -415,6 +449,7 @@ async fn chat_completion_raw(
 
     let resp = req.send().await.map_err(|e| HttpErrorInfo {
         status: e.status(),
+        retryable_body: e.is_timeout() || e.is_connect(),
         message: if e.is_timeout() {
             format!("Timed out waiting for model '{}' at {url}", model.trim())
         } else {
@@ -423,27 +458,79 @@ async fn chat_completion_raw(
     })?;
 
     let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+    let body_text = resp.text().await.map_err(|e| HttpErrorInfo {
+        status: Some(status),
+        retryable_body: true,
+        message: if e.is_timeout() {
+            format!(
+                "Timed out reading response body from model '{}' at {url} (HTTP {status})",
+                model.trim()
+            )
+        } else {
+            format!(
+                "Connection interrupted while reading AI response from model '{}' (HTTP {status}): {e}",
+                model.trim()
+            )
+        },
+    })?;
     if !status.is_success() {
         let detail: String = body_text.chars().take(280).collect();
         return Err(HttpErrorInfo {
             status: Some(status),
+            retryable_body: false,
             message: format!("AI endpoint returned HTTP {status}: {detail}"),
         });
     }
 
-    let parsed: Value = serde_json::from_str(&body_text).map_err(|e| HttpErrorInfo {
-        status: Some(status),
-        message: format!("Invalid JSON response from AI endpoint: {e}"),
+    let trimmed_body = body_text.trim();
+    if trimmed_body.is_empty() {
+        return Err(HttpErrorInfo {
+            status: Some(status),
+            retryable_body: true,
+            message: format!(
+                "AI endpoint returned an empty response body (HTTP {status}, content-type={content_type}) for model '{}'",
+                model.trim()
+            ),
+        });
+    }
+
+    let parsed: Value = serde_json::from_str(trimmed_body).map_err(|e| {
+        let snippet: String = trimmed_body.chars().take(240).collect();
+        HttpErrorInfo {
+            status: Some(status),
+            retryable_body: true,
+            message: format!(
+                "Invalid JSON response from AI endpoint (HTTP {status}, content-type={content_type}): {e} — body: {snippet}"
+            ),
+        }
     })?;
+    if let Some(err_val) = parsed.get("error") {
+        let err_msg = err_val["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        let err_code = err_val["code"].as_u64().and_then(|c| StatusCode::from_u16(c as u16).ok());
+        return Err(HttpErrorInfo {
+            status: err_code.or(Some(status)),
+            retryable_body: true,
+            message: format!("AI provider error from model '{}': {err_msg}", model.trim()),
+        });
+    }
     let message = &parsed["choices"][0]["message"];
     let content = extract_message_content(message).ok_or_else(|| {
         let finish_reason = parsed["choices"][0]["finish_reason"]
             .as_str()
             .unwrap_or("unknown");
-        let snippet: String = body_text.chars().take(240).collect();
+        let snippet: String = trimmed_body.chars().take(240).collect();
         HttpErrorInfo {
             status: Some(status),
+            retryable_body: true,
             message: format!(
                 "Missing choices[0].message.content in AI response (finish_reason={finish_reason}): {snippet}"
             ),
@@ -1111,6 +1198,30 @@ mod tests {
         assert_eq!(
             pick_best_model(&groq_models, "groq", "https://api.groq.com/openai/v1").as_deref(),
             Some("llama-3.1-8b-instant")
+        );
+
+        let or_models = vec![
+            "google/gemini-2.5-flash".into(),
+            "qwen/qwen-2.5-72b-instruct".into(),
+            "openrouter/free".into(),
+            "meta-llama/llama-3.3-70b-instruct:free".into(),
+        ];
+        assert_eq!(
+            pick_best_model(&or_models, "openrouter", "https://openrouter.ai/api/v1").as_deref(),
+            Some("openrouter/free")
+        );
+        let or_free_no_router = vec![
+            "google/gemini-2.5-flash".into(),
+            "meta-llama/llama-3.3-70b-instruct:free".into(),
+        ];
+        assert_eq!(
+            pick_best_model(
+                &or_free_no_router,
+                "openrouter",
+                "https://openrouter.ai/api/v1"
+            )
+            .as_deref(),
+            Some("meta-llama/llama-3.3-70b-instruct:free")
         );
     }
 

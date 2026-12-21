@@ -12,6 +12,7 @@ pub struct AdminUserRow {
     pub email: String,
     pub display_name: String,
     pub role: Role,
+    pub is_pro: bool,
     pub is_active: bool,
     pub pack_count: i64,
     pub job_count: i64,
@@ -65,9 +66,9 @@ impl UserDao {
         let id = Uuid::new_v4();
         let row = sqlx::query(
             r#"
-            INSERT INTO users (id, email, display_name, password_hash, role, is_active, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, true, now(), now())
-            RETURNING id, email, display_name, role, is_active, created_at
+            INSERT INTO users (id, email, display_name, password_hash, role, is_pro, is_active, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, false, true, now(), now())
+            RETURNING id, email, display_name, role, is_pro, is_active, created_at
             "#,
         )
         .bind(id)
@@ -85,7 +86,7 @@ impl UserDao {
     pub async fn find_with_password_by_email(&self, email: &str) -> Result<Option<(AuthUser, String)>> {
         let row = sqlx::query(
             r#"
-            SELECT id, email, display_name, password_hash, role, is_active, created_at
+            SELECT id, email, display_name, password_hash, role, is_pro, is_active, created_at
             FROM users
             WHERE email = $1
             "#,
@@ -109,10 +110,19 @@ impl UserDao {
         Ok(exists)
     }
 
+    pub async fn is_pro(&self, user_id: Uuid) -> Result<bool> {
+        let pro: Option<bool> =
+            sqlx::query_scalar("SELECT is_pro FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(pro.unwrap_or(false))
+    }
+
     #[allow(dead_code)]
     pub async fn find_by_id(&self, id: Uuid) -> Result<Option<AuthUser>> {
         let row = sqlx::query(
-            "SELECT id, email, display_name, role, is_active, created_at FROM users WHERE id = $1",
+            "SELECT id, email, display_name, role, is_pro, is_active, created_at FROM users WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -123,7 +133,7 @@ impl UserDao {
     pub async fn list_all_with_counts(&self) -> Result<Vec<AdminUserRow>> {
         let rows = sqlx::query(
             r#"
-            SELECT u.id, u.email, u.display_name, u.role, u.is_active, u.created_at, u.updated_at,
+            SELECT u.id, u.email, u.display_name, u.role, u.is_pro, u.is_active, u.created_at, u.updated_at,
                    COALESCE((SELECT COUNT(*) FROM packs p WHERE p.owner_id = u.id), 0) AS pack_count,
                    COALESCE((SELECT COUNT(*) FROM jobs j WHERE j.owner_id = u.id), 0) AS job_count
             FROM users u
@@ -140,6 +150,7 @@ impl UserDao {
                 email: r.get("email"),
                 display_name: r.get("display_name"),
                 role: Role::from_db(&r.get::<String, _>("role")),
+                is_pro: r.get("is_pro"),
                 is_active: r.get("is_active"),
                 pack_count: r.get("pack_count"),
                 job_count: r.get("job_count"),
@@ -219,7 +230,7 @@ impl SessionDao {
     pub async fn find_user_by_token_hash(&self, token_hash: &str) -> Result<Option<AuthUser>> {
         let row = sqlx::query(
             r#"
-            SELECT u.id, u.email, u.display_name, u.role, u.is_active, u.created_at
+            SELECT u.id, u.email, u.display_name, u.role, u.is_pro, u.is_active, u.created_at
             FROM auth_sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = $1 AND s.expires_at > now()
@@ -318,6 +329,7 @@ fn row_to_auth_user(r: &sqlx::postgres::PgRow) -> AuthUser {
         email: r.get("email"),
         display_name: r.get("display_name"),
         role: Role::from_db(&r.get::<String, _>("role")),
+        is_pro: r.get("is_pro"),
         is_active: r.get("is_active"),
         created_at: r.get("created_at"),
     }

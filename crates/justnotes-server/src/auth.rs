@@ -57,6 +57,7 @@ pub struct AuthUser {
     pub email: String,
     pub display_name: String,
     pub role: Role,
+    pub is_pro: bool,
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
 }

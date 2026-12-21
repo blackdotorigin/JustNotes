@@ -14,7 +14,7 @@ export interface PipelineProgress {
 export interface JobRecord {
   id: string;
   input: string;
-  state: "running" | "completed" | "failed";
+  state: "running" | "completed" | "failed" | "cancelled";
   progress: PipelineProgress;
   video_id: string | null;
   error: string | null;
@@ -33,6 +33,22 @@ export interface PackSummary {
   processed_at: string;
   is_custom_note: boolean;
   file_path: string | null;
+}
+
+export interface CalendarTask {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+export interface CalendarDay {
+  title: string;
+  markdown: string;
+  tasks: CalendarTask[];
+}
+
+export interface CalendarResponse {
+  days: Record<string, CalendarDay>;
 }
 
 export interface Chapter {
@@ -80,6 +96,9 @@ export interface AiSettings {
   api_key_masked: string;
   auto_clean_on_import: boolean;
   is_local: boolean;
+  using_internal_ai?: boolean;
+  pro_ai_daily_limit?: number | null;
+  pro_ai_remaining?: number | null;
 }
 
 export interface CleanOcrStats {
@@ -198,6 +217,7 @@ export interface AuthUser {
   email: string;
   display_name: string;
   role: UserRole;
+  is_pro: boolean;
   is_active: boolean;
   created_at: string;
 }
@@ -213,6 +233,7 @@ export interface AdminUserRow {
   email: string;
   display_name: string;
   role: UserRole;
+  is_pro: boolean;
   is_active: boolean;
   pack_count: number;
   job_count: number;

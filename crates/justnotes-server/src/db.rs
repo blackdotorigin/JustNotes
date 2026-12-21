@@ -1,7 +1,7 @@
 use crate::dao::{AiSettingsDao, SessionDao, UserDao};
-use crate::{BacklinkItem, JobRecord, JobState, PackDetail, PackSummary};
+use crate::{BacklinkItem, CalendarDay, JobRecord, JobState, PackDetail, PackSummary};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use justnotes_core::{FrameInfo, PipelineConfig, PipelineProgress, TranscriptSource, VideoMetadata};
 use regex::Regex;
 use sqlx::postgres::PgPoolOptions;
@@ -93,9 +93,19 @@ impl Database {
                 display_name  TEXT NOT NULL,
                 password_hash TEXT NOT NULL,
                 role          TEXT NOT NULL CHECK (role IN ('admin','user')) DEFAULT 'user',
+                is_pro        BOOLEAN NOT NULL DEFAULT false,
                 is_active     BOOLEAN NOT NULL DEFAULT true,
                 created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
                 updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            "#,
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_pro BOOLEAN NOT NULL DEFAULT false",
+            r#"
+            CREATE TABLE IF NOT EXISTS pro_ai_usage (
+                user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                usage_date DATE NOT NULL,
+                requests   INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, usage_date)
             )
             "#,
             r#"
@@ -133,7 +143,7 @@ impl Database {
                 allow_video_download   BOOLEAN NOT NULL DEFAULT true,
                 strict_lang            BOOLEAN NOT NULL DEFAULT true,
                 run_ocr                BOOLEAN NOT NULL DEFAULT true,
-                status                 TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed')),
+                status                 TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
                 stage                  TEXT NOT NULL DEFAULT 'queued',
                 message                TEXT NOT NULL DEFAULT '',
                 percent                SMALLINT NOT NULL DEFAULT 0,
@@ -143,6 +153,8 @@ impl Database {
                 updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
             )
             "#,
+            "ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_status_check",
+            "ALTER TABLE jobs ADD CONSTRAINT jobs_status_check CHECK (status IN ('queued','running','completed','failed','cancelled'))",
             "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS owner_id UUID REFERENCES users(id) ON DELETE CASCADE",
             "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS preferred_lang TEXT NOT NULL DEFAULT 'en'",
             "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS baseline_interval_secs BIGINT NOT NULL DEFAULT 1",
@@ -191,6 +203,17 @@ impl Database {
             "ALTER TABLE packs ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ NOT NULL DEFAULT now()",
             "CREATE INDEX IF NOT EXISTS idx_packs_search ON packs USING GIN (search_vec)",
             "CREATE INDEX IF NOT EXISTS idx_packs_owner ON packs (owner_id, processed_at DESC)",
+            r#"
+            CREATE TABLE IF NOT EXISTS calendar_entries (
+                owner_id   UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                entry_date DATE NOT NULL,
+                title      TEXT NOT NULL DEFAULT '',
+                markdown   TEXT NOT NULL DEFAULT '',
+                tasks      JSONB NOT NULL DEFAULT '[]'::jsonb,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (owner_id, entry_date)
+            )
+            "#,
             r#"
             CREATE TABLE IF NOT EXISTS frames (
                 id             TEXT NOT NULL,
@@ -301,6 +324,7 @@ impl Database {
         Ok(JobRecord {
             id: payload.id,
             input: payload.input.clone(),
+            owner_id: None,
             state: JobState::Running,
             progress: PipelineProgress {
                 stage: "queued".to_string(),
@@ -354,7 +378,7 @@ impl Database {
 
     pub async fn update_job_progress(&self, id: Uuid, progress: &PipelineProgress) -> Result<()> {
         sqlx::query(
-            "UPDATE jobs SET stage = $2, message = $3, percent = $4, updated_at = now() WHERE id = $1",
+            "UPDATE jobs SET stage = $2, message = $3, percent = $4, updated_at = now() WHERE id = $1 AND status = 'running'",
         )
         .bind(id)
         .bind(&progress.stage)
@@ -365,9 +389,30 @@ impl Database {
         Ok(())
     }
 
+    pub async fn cancel_job_for_owner(&self, id: Uuid, owner_id: Uuid) -> Result<Option<()>> {
+        let row = sqlx::query(
+            "UPDATE jobs SET status = 'cancelled', stage = 'cancelled', message = 'Stopped by user', error = NULL, updated_at = now() WHERE id = $1 AND owner_id = $2 AND status IN ('queued','running') RETURNING id",
+        )
+        .bind(id)
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|_| ()))
+    }
+
+    pub async fn is_job_running(&self, id: Uuid) -> Result<bool> {
+        let running = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = $1 AND status = 'running')",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(running)
+    }
+
     pub async fn complete_job(&self, id: Uuid, video_id: &str, message: &str) -> Result<()> {
         sqlx::query(
-            "UPDATE jobs SET status = 'completed', stage = 'done', message = $3, percent = 100, video_id = $2, updated_at = now() WHERE id = $1",
+            "UPDATE jobs SET status = 'completed', stage = 'done', message = $3, percent = 100, video_id = $2, updated_at = now() WHERE id = $1 AND status = 'running'",
         )
         .bind(id)
         .bind(video_id)
@@ -379,13 +424,60 @@ impl Database {
 
     pub async fn fail_job(&self, id: Uuid, error: &str) -> Result<()> {
         sqlx::query(
-            "UPDATE jobs SET status = 'failed', error = $2, updated_at = now() WHERE id = $1",
+            "UPDATE jobs SET status = 'failed', error = $2, updated_at = now() WHERE id = $1 AND status = 'running'",
         )
         .bind(id)
         .bind(error)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn get_pro_ai_usage_today(&self, user_id: Uuid) -> Result<i32> {
+        let used: i32 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT requests FROM pro_ai_usage WHERE user_id = $1 AND usage_date = CURRENT_DATE), 0)",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(used)
+    }
+
+    /// Atomically increments today's internal Pro AI counter if below `daily_limit`.
+    /// Returns `Some(remaining)` when allowed, or `None` when the daily limit is reached.
+    /// If `daily_limit <= 0`, usage is still recorded without enforcing a cap.
+    pub async fn consume_pro_ai_quota(&self, user_id: Uuid, daily_limit: i32) -> Result<Option<i32>> {
+        if daily_limit <= 0 {
+            sqlx::query(
+                r#"
+                INSERT INTO pro_ai_usage (user_id, usage_date, requests)
+                VALUES ($1, CURRENT_DATE, 1)
+                ON CONFLICT (user_id, usage_date)
+                DO UPDATE SET requests = pro_ai_usage.requests + 1
+                "#,
+            )
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+            return Ok(Some(-1));
+        }
+
+        let row: Option<i32> = sqlx::query_scalar(
+            r#"
+            INSERT INTO pro_ai_usage (user_id, usage_date, requests)
+            VALUES ($1, CURRENT_DATE, 1)
+            ON CONFLICT (user_id, usage_date)
+            DO UPDATE SET requests = pro_ai_usage.requests + 1
+            WHERE pro_ai_usage.requests < $2
+            RETURNING requests
+            "#,
+        )
+        .bind(user_id)
+        .bind(daily_limit)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|used| (daily_limit - used).max(0)))
     }
 
     pub async fn list_jobs_for_owner(&self, owner_id: Uuid) -> Result<Vec<JobRecord>> {
@@ -586,6 +678,65 @@ impl Database {
         .await?;
 
         Ok(rows.into_iter().map(row_to_pack_summary).collect())
+    }
+
+    pub async fn list_calendar_entries_for_owner(
+        &self,
+        owner_id: Uuid,
+    ) -> Result<Vec<(String, CalendarDay)>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT to_char(entry_date, 'YYYY-MM-DD') AS entry_date, title, markdown, tasks
+            FROM calendar_entries
+            WHERE owner_id = $1
+            ORDER BY entry_date
+            "#,
+        )
+        .bind(owner_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                let tasks = serde_json::from_value(row.try_get("tasks")?)?;
+                Ok((
+                    row.try_get("entry_date")?,
+                    CalendarDay {
+                        title: row.try_get("title")?,
+                        markdown: row.try_get("markdown")?,
+                        tasks,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn save_calendar_day(
+        &self,
+        owner_id: Uuid,
+        date: NaiveDate,
+        day: &CalendarDay,
+    ) -> Result<()> {
+        let tasks = serde_json::to_value(&day.tasks)?;
+        sqlx::query(
+            r#"
+            INSERT INTO calendar_entries (owner_id, entry_date, title, markdown, tasks)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (owner_id, entry_date) DO UPDATE
+            SET title = EXCLUDED.title,
+                markdown = EXCLUDED.markdown,
+                tasks = EXCLUDED.tasks,
+                updated_at = now()
+            "#,
+        )
+        .bind(owner_id)
+        .bind(date)
+        .bind(&day.title)
+        .bind(&day.markdown)
+        .bind(tasks)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn get_pack_for_owner(
@@ -899,6 +1050,7 @@ fn row_to_job(r: sqlx::postgres::PgRow) -> JobRecord {
     let state = match status.as_str() {
         "completed" => JobState::Completed,
         "failed" => JobState::Failed,
+        "cancelled" => JobState::Cancelled,
         _ => JobState::Running,
     };
     let created_at: DateTime<Utc> = r.get("created_at");
@@ -906,6 +1058,7 @@ fn row_to_job(r: sqlx::postgres::PgRow) -> JobRecord {
     JobRecord {
         id: r.get("id"),
         input: r.get("input"),
+        owner_id: None,
         state,
         progress: PipelineProgress {
             stage: r.get("stage"),

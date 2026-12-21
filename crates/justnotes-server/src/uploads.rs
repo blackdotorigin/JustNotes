@@ -744,6 +744,7 @@ mod tests {
             email: "test@example.com".to_string(),
             display_name: "Test".to_string(),
             role: crate::auth::Role::User,
+            is_pro: false,
             is_active: true,
             created_at: Utc::now(),
         };

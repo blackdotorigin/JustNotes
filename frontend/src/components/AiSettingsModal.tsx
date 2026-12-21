@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from "react";
-import { Check, Loader2, Sparkles, X } from "lucide-react";
+import { Check, Cpu, Loader2, Sparkles, X } from "lucide-react";
 import { detectAiModel, fetchAiSettings, saveAiSettings, testAiSettings } from "../api";
+import { ModelSelectorCard } from "./ModelSelectorCard";
+import { getModelTierById, readSavedModelTier, type ModelTierId } from "../lib/modelTiers";
 import type { AiSettings } from "../types";
+
+type ModalTab = "device" | "cloud";
 
 interface Props {
   onClose: () => void;
   onSaved: (settings: AiSettings) => void;
+  initialTab?: ModalTab;
+  onModelTierChange?: (tier: ModelTierId) => void;
 }
 
 const PRESETS: {
@@ -66,7 +72,16 @@ const PRESETS: {
   }
 ];
 
-export const AiSettingsModal: React.FC<Props> = ({ onClose, onSaved }) => {
+export const AiSettingsModal: React.FC<Props> = ({
+  onClose,
+  onSaved,
+  initialTab = "device",
+  onModelTierChange
+}) => {
+  const [activeTab, setActiveTab] = useState<ModalTab>(initialTab);
+  const [selectedTier, setSelectedTier] = useState<ModelTierId>(
+    () => readSavedModelTier() ?? "medium"
+  );
   const [provider, setProvider] = useState("gemini");
   const [baseUrl, setBaseUrl] = useState(PRESETS[0].base_url);
   const [model, setModel] = useState("");
@@ -74,6 +89,9 @@ export const AiSettingsModal: React.FC<Props> = ({ onClose, onSaved }) => {
   const [hasStoredKey, setHasStoredKey] = useState(false);
   const [maskedKey, setMaskedKey] = useState("");
   const [autoClean, setAutoClean] = useState(true);
+  const [usingInternalAi, setUsingInternalAi] = useState(false);
+  const [proDailyLimit, setProDailyLimit] = useState<number | null>(null);
+  const [proRemaining, setProRemaining] = useState<number | null>(null);
 
   const [detecting, setDetecting] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -89,6 +107,9 @@ export const AiSettingsModal: React.FC<Props> = ({ onClose, onSaved }) => {
         setHasStoredKey(s.has_api_key);
         setMaskedKey(s.api_key_masked);
         setAutoClean(s.auto_clean_on_import);
+        setUsingInternalAi(Boolean(s.using_internal_ai));
+        setProDailyLimit(s.pro_ai_daily_limit ?? null);
+        setProRemaining(s.pro_ai_remaining ?? null);
       })
       .catch(() => null);
   }, []);
@@ -174,23 +195,81 @@ export const AiSettingsModal: React.FC<Props> = ({ onClose, onSaved }) => {
     }
   };
 
+  const handleModelTierSelect = (tier: ModelTierId) => {
+    setSelectedTier(tier);
+    onModelTierChange?.(tier);
+  };
+
+  const selectedTierSpec = getModelTierById(selectedTier);
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <form
-        className="modal-card"
+        className="modal-card modal-card-wide"
         onSubmit={handleSave}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
           <h3 style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-            <Sparkles size={16} /> Connect Personal AI
+            {activeTab === "device" ? <Cpu size={16} /> : <Sparkles size={16} />}
+            {activeTab === "device" ? "AI & On-Device Model" : "Connect Personal AI"}
           </h3>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
             <X size={16} />
           </button>
         </div>
 
+        <div className="modal-tabs" role="tablist" aria-label="AI mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "device"}
+            className={`modal-tab-btn ${activeTab === "device" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("device")}
+          >
+            <Cpu size={14} />
+            <span>On-Device Model</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "cloud"}
+            className={`modal-tab-btn ${activeTab === "cloud" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("cloud")}
+          >
+            <Sparkles size={14} />
+            <span>Cloud API Key</span>
+          </button>
+        </div>
+
         <div className="modal-body">
+          {activeTab === "device" ? (
+            <ModelSelectorCard
+              selectedTier={selectedTier}
+              onSelectTier={handleModelTierSelect}
+            />
+          ) : (
+            <>
+          {usingInternalAi && (
+            <div
+              style={{
+                margin: "0 0 14px",
+                padding: "10px 12px",
+                borderRadius: 10,
+                background: "var(--vn-teal-soft)",
+                color: "var(--vn-ink)",
+                fontSize: "0.8rem",
+                lineHeight: 1.45
+              }}
+            >
+              <strong>Pro AI is active</strong> (powered by built-in OpenRouter free models).
+              {proDailyLimit !== null && proRemaining !== null && (
+                <> {proRemaining}/{proDailyLimit} generations remaining today.</>
+              )}{" "}
+              Add your own API key below only if you want to override it.
+            </div>
+          )}
+
           <p style={{ margin: "0 0 14px", fontSize: "0.84rem", color: "var(--ink-secondary)" }}>
             Link your API key once and JustNotes automatically picks the best model and turns OCR +
             video into clean textbook notes in <strong>one single request</strong>. Your key is
@@ -292,22 +371,35 @@ export const AiSettingsModal: React.FC<Props> = ({ onClose, onSaved }) => {
               {statusMsg.text}
             </div>
           )}
+            </>
+          )}
         </div>
 
-        <div className="modal-foot" style={{ justifyContent: "space-between" }}>
-          <button type="button" className="subtle-btn" onClick={() => void handleTest()} disabled={testing}>
-            {testing ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-            {testing ? "Testing..." : "Test Connection"}
-          </button>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="subtle-btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="submit" className="accent-btn" disabled={saving}>
-              {saving ? "Saving..." : "Save Settings"}
+        {activeTab === "device" ? (
+          <div className="modal-foot" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <span className="model-foot-summary">
+              Selected: <strong>{selectedTierSpec.label}</strong> ({selectedTierSpec.modelName} · {selectedTierSpec.quantization})
+            </span>
+            <button type="button" className="accent-btn" onClick={onClose}>
+              Done
             </button>
           </div>
-        </div>
+        ) : (
+          <div className="modal-foot" style={{ justifyContent: "space-between" }}>
+            <button type="button" className="subtle-btn" onClick={() => void handleTest()} disabled={testing}>
+              {testing ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+              {testing ? "Testing..." : "Test Connection"}
+            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="subtle-btn" onClick={onClose}>
+                Cancel
+              </button>
+              <button type="submit" className="accent-btn" disabled={saving}>
+                {saving ? "Saving..." : "Save Settings"}
+              </button>
+            </div>
+          </div>
+        )}
       </form>
     </div>
   );

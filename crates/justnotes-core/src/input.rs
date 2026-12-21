@@ -54,6 +54,7 @@ pub async fn check_tools() -> ToolAvailability {
 
 async fn tool_exists(bin: &str, args: &[&str]) -> bool {
     Command::new(bin)
+        .kill_on_drop(true)
         .args(args)
         .output()
         .await
@@ -153,6 +154,7 @@ pub fn resolve_input_target(
 /// Inspects a local media file with `ffprobe` for resolution, duration, tags, and description timestamps.
 pub async fn probe_local_video(path: &Path) -> Result<LocalVideoProbe> {
     let output = Command::new("ffprobe")
+        .kill_on_drop(true)
         .args([
             "-v",
             "quiet",
@@ -300,6 +302,7 @@ pub fn parse_chapters_from_description(description: &str, total_duration: f64) -
 pub async fn fetch_youtube_metadata(video_id: &str) -> Result<YtMetadata> {
     let url = canonical_youtube_url(video_id);
     let output = Command::new("yt-dlp")
+        .kill_on_drop(true)
         .args([
             "--dump-single-json",
             "--skip-download",
@@ -499,13 +502,14 @@ pub async fn download_video(video_id: &str, cache_dir: &Path) -> Result<PathBuf>
     let out_tmpl = cache_dir.join(format!("{video_id}.%(ext)s"));
 
     let output = Command::new("yt-dlp")
+        .kill_on_drop(true)
         .args([
             "--no-playlist",
             "--no-warnings",
+            "-N",
+            "4",
             "-f",
-            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
-            "--merge-output-format",
-            "mp4",
+            "bestvideo[height<=720][ext=mp4]/best[height<=720][ext=mp4]/best[height<=720]/best",
             "-o",
         ])
         .arg(&out_tmpl)
@@ -591,6 +595,7 @@ pub async fn fetch_subtitles(
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             }
             let output = Command::new("yt-dlp")
+                .kill_on_drop(true)
                 .args([
                     sub_flag,
                     "--sub-langs",

@@ -14,10 +14,10 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
     Json, Router,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use clap::Parser;
 use db::{Database, QueuedJobPayload};
 use justnotes_core::input::check_tools;
@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, RwLock, Semaphore};
+use tokio::task::AbortHandle;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
@@ -54,6 +55,7 @@ struct Args {
 struct AppState {
     output_root: PathBuf,
     jobs: Arc<RwLock<HashMap<Uuid, JobRecord>>>,
+    job_tasks: Arc<RwLock<HashMap<Uuid, AbortHandle>>>,
     db: Option<Database>,
     job_sem: Arc<Semaphore>,
 }
@@ -69,12 +71,15 @@ enum JobState {
     Running,
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct JobRecord {
     id: Uuid,
     input: String,
+    #[serde(skip)]
+    owner_id: Option<Uuid>,
     state: JobState,
     progress: PipelineProgress,
     video_id: Option<String>,
@@ -109,6 +114,25 @@ struct UpdatePackRequest {
     title: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CalendarTask {
+    id: String,
+    text: String,
+    done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CalendarDay {
+    title: String,
+    markdown: String,
+    tasks: Vec<CalendarTask>,
+}
+
+#[derive(Debug, Serialize)]
+struct CalendarResponse {
+    days: HashMap<String, CalendarDay>,
+}
+
 #[derive(Debug, Serialize)]
 struct AiSettingsResponse {
     provider: String,
@@ -118,6 +142,9 @@ struct AiSettingsResponse {
     api_key_masked: String,
     auto_clean_on_import: bool,
     is_local: bool,
+    using_internal_ai: bool,
+    pro_ai_daily_limit: Option<i32>,
+    pro_ai_remaining: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,6 +289,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         output_root: args.output_root.clone(),
         jobs: Arc::new(RwLock::new(HashMap::new())),
+        job_tasks: Arc::new(RwLock::new(HashMap::new())),
         db: db.clone(),
         job_sem: Arc::new(Semaphore::new(max_jobs)),
     };
@@ -271,12 +299,21 @@ async fn main() -> anyhow::Result<()> {
         for worker_idx in 0..max_jobs {
             let wdb = worker_db.clone();
             let root = args.output_root.clone();
+            let job_tasks = state.job_tasks.clone();
             tokio::spawn(async move {
                 tracing::info!("Postgres job worker #{worker_idx} started");
                 loop {
                     match wdb.claim_next_queued_job().await {
                         Ok(Some(payload)) => {
-                            execute_queued_job(payload, root.clone(), Some(wdb.clone()), None).await;
+                            execute_tracked_job(
+                                payload,
+                                root.clone(),
+                                Some(wdb.clone()),
+                                None,
+                                job_tasks.clone(),
+                                None,
+                            )
+                            .await;
                         }
                         Ok(None) => {
                             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -360,11 +397,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tools", get(tools_status))
         .route("/api/search", get(search_packs))
         .route("/api/jobs", get(list_jobs).post(create_job))
-        .route("/api/jobs/{id}", get(get_job))
+        .route("/api/jobs/{id}", get(get_job).delete(cancel_job))
         .route("/api/ai/settings", get(get_ai_settings).put(put_ai_settings))
         .route("/api/ai/test", post(test_ai_settings))
         .route("/api/ai/detect-model", post(detect_ai_model))
         .route("/api/notes", post(create_note))
+        .route("/api/calendar", get(get_calendar))
+        .route("/api/calendar/{date}", put(save_calendar_day))
         .route("/api/packs", get(list_packs))
         .route(
             "/api/packs/{video_id}",
@@ -934,7 +973,11 @@ async fn list_jobs(
         };
     }
     let guard = state.jobs.read().await;
-    let mut items: Vec<JobRecord> = guard.values().cloned().collect();
+    let mut items: Vec<JobRecord> = guard
+        .values()
+        .filter(|job| job.owner_id == Some(user.id))
+        .cloned()
+        .collect();
     items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     (StatusCode::OK, Json(items)).into_response()
 }
@@ -961,12 +1004,227 @@ async fn get_job(
     }
     let guard = state.jobs.read().await;
     match guard.get(&id) {
-        Some(job) => (StatusCode::OK, Json(serde_json::to_value(job).unwrap())).into_response(),
+        Some(job) if job.owner_id == Some(user.id) => {
+            (StatusCode::OK, Json(serde_json::to_value(job).unwrap())).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Job not found" })),
         )
             .into_response(),
+        Some(_) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Job not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn cancel_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> impl IntoResponse {
+    if let Some(ref db) = state.db {
+        return match db.cancel_job_for_owner(id, user.id).await {
+            Ok(Some(())) => {
+                if let Some(task) = state.job_tasks.read().await.get(&id) {
+                    task.abort();
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "status": "cancelled" })),
+                )
+                    .into_response()
+            }
+            Ok(None) => match db.get_job_for_owner(id, user.id).await {
+                Ok(Some(_)) => (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "error": "This job is no longer running." })),
+                )
+                    .into_response(),
+                Ok(None) => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": "Job not found" })),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("DB error: {error}") })),
+                )
+                    .into_response(),
+            },
+            Err(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Failed to stop job: {error}") })),
+            )
+                .into_response(),
+        };
+    }
+
+    {
+        let mut jobs = state.jobs.write().await;
+        let Some(job) = jobs.get_mut(&id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Job not found" })),
+            )
+                .into_response();
+        };
+        if job.owner_id != Some(user.id) {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Job not found" })),
+            )
+                .into_response();
+        }
+        if !matches!(&job.state, JobState::Running) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "This job is no longer running." })),
+            )
+                .into_response();
+        }
+        job.state = JobState::Cancelled;
+        job.progress = PipelineProgress {
+            stage: "cancelled".to_string(),
+            message: "Stopped by user".to_string(),
+            percent: job.progress.percent,
+        };
+        job.updated_at = Utc::now();
+    }
+
+    if let Some(task) = state.job_tasks.read().await.get(&id) {
+        task.abort();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "cancelled" })),
+    )
+        .into_response()
+}
+
+async fn execute_tracked_job(
+    payload: QueuedJobPayload,
+    output_root: PathBuf,
+    db: Option<Database>,
+    mem_jobs: Option<Arc<RwLock<HashMap<Uuid, JobRecord>>>>,
+    job_tasks: Arc<RwLock<HashMap<Uuid, AbortHandle>>>,
+    semaphore: Option<Arc<Semaphore>>,
+) {
+    let id = payload.id;
+    let cleanup_input = payload.input.clone();
+    let cleanup_local = payload.local_video_path.clone();
+    let cleanup_root = output_root.clone();
+    let monitor_db = db.clone();
+    let mem_check = mem_jobs.clone();
+    let (start_tx, start_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        if start_rx.await.is_err() {
+            return;
+        }
+        if let Some(ref db) = db {
+            match db.is_job_running(id).await {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!("Failed to verify job {id} before starting: {error}");
+                }
+            }
+        }
+        if let Some(ref jobs) = mem_check {
+            let guard = jobs.read().await;
+            if !guard
+                .get(&id)
+                .is_some_and(|job| matches!(&job.state, JobState::Running))
+            {
+                return;
+            }
+        }
+        let _permit = if let Some(semaphore) = semaphore {
+            match semaphore.acquire_owned().await {
+                Ok(permit) => Some(permit),
+                Err(error) => {
+                    tracing::error!("Job {id} could not acquire a worker permit: {error}");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        execute_queued_job(payload, output_root, db, mem_jobs).await;
+    });
+    job_tasks.write().await.insert(id, task.abort_handle());
+    let _ = start_tx.send(());
+
+    if let Some(db) = monitor_db {
+        let mut task = task;
+        loop {
+            tokio::select! {
+                result = &mut task => {
+                    if let Err(error) = result {
+                        if !error.is_cancelled() {
+                            tracing::error!("Job {id} task failed: {error}");
+                        }
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                    match db.is_job_running(id).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            task.abort();
+                            let _ = task.await;
+                            cleanup_cancelled_job_artifacts(&cleanup_root, &cleanup_input, cleanup_local.as_deref());
+                            break;
+                        }
+                        Err(error) => tracing::warn!("Failed to check cancellation for job {id}: {error}"),
+                    }
+                }
+            }
+        }
+    } else if let Err(error) = task.await {
+        if error.is_cancelled() {
+            cleanup_cancelled_job_artifacts(&cleanup_root, &cleanup_input, cleanup_local.as_deref());
+        } else {
+            tracing::error!("Job {id} task failed: {error}");
+        }
+    }
+
+    job_tasks.write().await.remove(&id);
+}
+
+fn cleanup_cancelled_job_artifacts(output_root: &Path, input: &str, local_video_path: Option<&str>) {
+    let maybe_local = local_video_path.map(Path::new);
+    let Ok((maybe_id, _)) = justnotes_core::input::resolve_input_target(input, maybe_local) else {
+        return;
+    };
+    let Some(video_id) = maybe_id else {
+        return;
+    };
+    if !is_safe_id(&video_id) {
+        return;
+    }
+
+    let work_dir = output_root.join(&video_id).join(".work");
+    if work_dir.exists() {
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    if maybe_local.is_none() {
+        let videos_dir = output_root.join("_videos");
+        let prefix = format!("{video_id}.");
+        if let Ok(entries) = std::fs::read_dir(&videos_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with(&prefix) && (name.ends_with(".part") || name.ends_with(".ytdl")) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
     }
 }
 
@@ -990,8 +1248,10 @@ async fn execute_queued_job(
             }
             if let Some(ref m) = mem_prog {
                 if let Some(j) = m.write().await.get_mut(&id) {
-                    j.progress = prog;
-                    j.updated_at = Utc::now();
+                    if matches!(&j.state, JobState::Running) {
+                        j.progress = prog;
+                        j.updated_at = Utc::now();
+                    }
                 }
             }
         }
@@ -1011,61 +1271,99 @@ async fn execute_queued_job(
             let mut done_msg = "Study pack generated".to_string();
             let dir = output_root.join(&asset_dir);
 
-            let ai_cfg = match (&db, owner_id) {
-                (Some(d), Some(oid)) => d.ai_settings().get_for_user(oid).await.unwrap_or_default(),
-                _ => load_ai_config(&output_root),
+            let (ai_cfg, using_internal) = match (&db, owner_id) {
+                (Some(d), Some(oid)) => resolve_ai_config_for_user(d, oid, None).await,
+                _ => (load_ai_config(&output_root), false),
             };
             if ai_cfg.is_configured() && ai_cfg.auto_clean_on_import {
-                let prog = PipelineProgress {
-                    stage: "ai_notes".to_string(),
-                    message: "Generating clean textbook notes with AI (1 request)...".to_string(),
-                    percent: 92,
-                };
                 if let Some(ref d) = db {
-                    let _ = d.update_job_progress(id, &prog).await;
+                    if matches!(d.is_job_running(id).await, Ok(false)) {
+                        return;
+                    }
                 }
                 if let Some(ref m) = mem_jobs {
-                    if let Some(j) = m.write().await.get_mut(&id) {
-                        j.progress = prog;
-                        j.updated_at = Utc::now();
+                    let still_running = m
+                        .read()
+                        .await
+                        .get(&id)
+                        .is_some_and(|j| matches!(&j.state, JobState::Running));
+                    if !still_running {
+                        return;
                     }
                 }
-
-                match generate_clean_pack_notes(
-                    &ai_cfg,
-                    &pack.metadata,
-                    &pack.cues,
-                    &pack.frames,
-                )
-                .await
-                {
-                    Ok(enhanced) => {
-                        backup_raw_artifacts(&dir);
-                        let _ = std::fs::write(dir.join("notes.md"), &enhanced.notes_md);
-                        let _ = std::fs::write(
-                            dir.join("code-snippets.md"),
-                            &enhanced.code_snippets_md,
-                        );
-                        let _ = std::fs::write(dir.join("diagrams.md"), &enhanced.diagrams_md);
-
-                        pack.notes_md = enhanced.notes_md;
-                        pack.code_snippets_md = enhanced.code_snippets_md;
-                        pack.diagrams_md = enhanced.diagrams_md;
-                        pack.metadata.status = "ai_enhanced".to_string();
-                        if let Ok(meta_json) = serde_json::to_string_pretty(&pack.metadata) {
-                            let _ = std::fs::write(dir.join("metadata.json"), meta_json);
+                let mut quota_ok = true;
+                if using_internal {
+                    if let (Some(d), Some(oid)) = (&db, owner_id) {
+                        let limit = pro_ai_daily_limit();
+                        match d.consume_pro_ai_quota(oid, limit).await {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                quota_ok = false;
+                                pack.metadata.warnings.push(format!(
+                                    "Daily Pro AI clean-note limit ({limit}/day) reached; kept raw notes."
+                                ));
+                            }
+                            Err(e) => {
+                                quota_ok = false;
+                                tracing::warn!("Failed to check Pro AI quota for {oid}: {e}");
+                            }
                         }
-                        done_msg = format!("Clean AI notes ready ({})", enhanced.model_used);
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Auto AI enhancement failed for {scoped_video_id}, keeping raw notes: {e}"
-                        );
-                        pack.metadata
-                            .warnings
-                            .push(format!("Auto AI note cleanup failed: {e}"));
-                        if let Ok(meta_json) = serde_json::to_string_pretty(&pack.metadata) {
-                            let _ = std::fs::write(dir.join("metadata.json"), meta_json);
+                }
+                if quota_ok {
+                    let prog = PipelineProgress {
+                        stage: "ai_notes".to_string(),
+                        message: "Generating clean textbook notes with AI (1 request)...".to_string(),
+                        percent: 92,
+                    };
+                    if let Some(ref d) = db {
+                        let _ = d.update_job_progress(id, &prog).await;
+                    }
+                    if let Some(ref m) = mem_jobs {
+                        if let Some(j) = m.write().await.get_mut(&id) {
+                            if matches!(&j.state, JobState::Running) {
+                                j.progress = prog;
+                                j.updated_at = Utc::now();
+                            }
+                        }
+                    }
+
+                    match generate_clean_pack_notes(
+                        &ai_cfg,
+                        &pack.metadata,
+                        &pack.cues,
+                        &pack.frames,
+                    )
+                    .await
+                    {
+                        Ok(enhanced) => {
+                            backup_raw_artifacts(&dir);
+                            let _ = std::fs::write(dir.join("notes.md"), &enhanced.notes_md);
+                            let _ = std::fs::write(
+                                dir.join("code-snippets.md"),
+                                &enhanced.code_snippets_md,
+                            );
+                            let _ = std::fs::write(dir.join("diagrams.md"), &enhanced.diagrams_md);
+
+                            pack.notes_md = enhanced.notes_md;
+                            pack.code_snippets_md = enhanced.code_snippets_md;
+                            pack.diagrams_md = enhanced.diagrams_md;
+                            pack.metadata.status = "ai_enhanced".to_string();
+                            if let Ok(meta_json) = serde_json::to_string_pretty(&pack.metadata) {
+                                let _ = std::fs::write(dir.join("metadata.json"), meta_json);
+                            }
+                            done_msg = format!("Clean AI notes ready ({})", enhanced.model_used);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Auto AI enhancement failed for {scoped_video_id}, keeping raw notes: {e}"
+                            );
+                            pack.metadata
+                                .warnings
+                                .push(format!("Auto AI note cleanup failed: {e}"));
+                            if let Ok(meta_json) = serde_json::to_string_pretty(&pack.metadata) {
+                                let _ = std::fs::write(dir.join("metadata.json"), meta_json);
+                            }
                         }
                     }
                 }
@@ -1094,27 +1392,31 @@ async fn execute_queued_job(
             }
             if let Some(ref m) = mem_jobs {
                 if let Some(j) = m.write().await.get_mut(&id) {
-                    j.updated_at = Utc::now();
-                    j.state = JobState::Completed;
-                    j.video_id = Some(scoped_video_id);
-                    j.progress = PipelineProgress {
-                        stage: "done".to_string(),
-                        message: done_msg,
-                        percent: 100,
-                    };
+                    if matches!(&j.state, JobState::Running) {
+                        j.updated_at = Utc::now();
+                        j.state = JobState::Completed;
+                        j.video_id = Some(scoped_video_id);
+                        j.progress = PipelineProgress {
+                            stage: "done".to_string(),
+                            message: done_msg,
+                            percent: 100,
+                        };
+                    }
                 }
             }
         }
         Err(err) => {
-            let msg = err.to_string();
+            let msg = format!("{err:#}");
             if let Some(ref d) = db {
                 let _ = d.fail_job(id, &msg).await;
             }
             if let Some(ref m) = mem_jobs {
                 if let Some(j) = m.write().await.get_mut(&id) {
-                    j.updated_at = Utc::now();
-                    j.state = JobState::Failed;
-                    j.error = Some(msg);
+                    if matches!(&j.state, JobState::Running) {
+                        j.updated_at = Utc::now();
+                        j.state = JobState::Failed;
+                        j.error = Some(msg);
+                    }
                 }
             }
         }
@@ -1195,6 +1497,7 @@ async fn create_job(
     let record = JobRecord {
         id,
         input: payload.input.clone(),
+        owner_id: Some(user.id),
         state: JobState::Running,
         progress: PipelineProgress {
             stage: "queued".to_string(),
@@ -1211,11 +1514,9 @@ async fn create_job(
     let jobs_ref = state.jobs.clone();
     let root = state.output_root.clone();
     let sem = state.job_sem.clone();
+    let job_tasks = state.job_tasks.clone();
     tokio::spawn(async move {
-        let Ok(_permit) = sem.acquire_owned().await else {
-            return;
-        };
-        execute_queued_job(payload, root, None, Some(jobs_ref)).await;
+        execute_tracked_job(payload, root, None, Some(jobs_ref), job_tasks, Some(sem)).await;
     });
 
     (StatusCode::ACCEPTED, Json(record)).into_response()
@@ -1332,6 +1633,91 @@ fn read_dotenv_var(key: &str) -> Option<String> {
         }
     }
     None
+}
+
+async fn get_calendar(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Calendar sync requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    match db.list_calendar_entries_for_owner(user.id).await {
+        Ok(entries) => (
+            StatusCode::OK,
+            Json(CalendarResponse {
+                days: entries.into_iter().collect(),
+            }),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to load calendar: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_calendar_day(
+    user: AuthUser,
+    State(state): State<AppState>,
+    AxumPath(date): AxumPath<String>,
+    Json(day): Json<CalendarDay>,
+) -> impl IntoResponse {
+    let Ok(parsed_date) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Date must use the YYYY-MM-DD format." })),
+        )
+            .into_response();
+    };
+    if parsed_date.to_string() != date {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Date must use the YYYY-MM-DD format." })),
+        )
+            .into_response();
+    }
+    if day.title.chars().count() > 120 || day.markdown.len() > 500_000 || day.tasks.len() > 500 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Calendar entry exceeds the allowed size." })),
+        )
+            .into_response();
+    }
+    if day.tasks.iter().any(|task| task.id.is_empty() || task.text.chars().count() > 2_000) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Calendar checklist item is invalid or too long." })),
+        )
+            .into_response();
+    }
+
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Calendar sync requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    match db.save_calendar_day(user.id, parsed_date, &day).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "saved" })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to save calendar entry: {error}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn create_note(
@@ -1892,6 +2278,59 @@ fn load_ai_config(output_root: &Path) -> AiConfig {
         .unwrap_or_default()
 }
 
+fn env_or_dotenv(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| read_dotenv_var(key))
+}
+
+fn load_internal_pro_ai_config() -> Option<AiConfig> {
+    let api_key = env_or_dotenv("JUSTNOTES_INTERNAL_AI_API_KEY")?;
+    let base_url = env_or_dotenv("JUSTNOTES_INTERNAL_AI_BASE_URL")
+        .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
+    let model = env_or_dotenv("JUSTNOTES_INTERNAL_AI_MODEL")
+        .unwrap_or_else(|| "openrouter/free".to_string());
+    Some(AiConfig {
+        provider: "openrouter".to_string(),
+        base_url,
+        model,
+        api_key,
+        auto_clean_on_import: true,
+    })
+}
+
+fn pro_ai_daily_limit() -> i32 {
+    env_or_dotenv("JUSTNOTES_PRO_AI_DAILY_LIMIT")
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(10)
+}
+
+/// Resolves the effective AI config for a user:
+/// 1. User's own configured API key / local endpoint (never counts against internal quota).
+/// 2. If `is_pro` is true and server-side internal OpenRouter key is configured, returns it.
+/// 3. Otherwise returns the user's unconfigured default config.
+async fn resolve_ai_config_for_user(
+    db: &Database,
+    user_id: Uuid,
+    known_is_pro: Option<bool>,
+) -> (AiConfig, bool) {
+    let user_cfg = db.ai_settings().get_for_user(user_id).await.unwrap_or_default();
+    if user_cfg.is_configured() {
+        return (user_cfg, false);
+    }
+    let is_pro = match known_is_pro {
+        Some(v) => v,
+        None => db.users().is_pro(user_id).await.unwrap_or(false),
+    };
+    if is_pro {
+        if let Some(internal) = load_internal_pro_ai_config() {
+            return (internal, true);
+        }
+    }
+    (user_cfg, false)
+}
+
 fn to_settings_response(cfg: &AiConfig) -> AiSettingsResponse {
     AiSettingsResponse {
         provider: cfg.provider.clone(),
@@ -1901,6 +2340,9 @@ fn to_settings_response(cfg: &AiConfig) -> AiSettingsResponse {
         api_key_masked: cfg.masked_key(),
         auto_clean_on_import: cfg.auto_clean_on_import,
         is_local: cfg.is_local(),
+        using_internal_ai: false,
+        pro_ai_daily_limit: None,
+        pro_ai_remaining: None,
     }
 }
 
@@ -1910,7 +2352,20 @@ async fn get_ai_settings(
 ) -> impl IntoResponse {
     if let Some(ref db) = state.db {
         return match db.ai_settings().get_for_user(user.id).await {
-            Ok(cfg) => (StatusCode::OK, Json(to_settings_response(&cfg))).into_response(),
+            Ok(cfg) => {
+                let mut resp = to_settings_response(&cfg);
+                if !cfg.is_configured() && user.is_pro && load_internal_pro_ai_config().is_some() {
+                    let limit = pro_ai_daily_limit();
+                    let used = db.get_pro_ai_usage_today(user.id).await.unwrap_or(0);
+                    resp.using_internal_ai = true;
+                    resp.auto_clean_on_import = true;
+                    if limit > 0 {
+                        resp.pro_ai_daily_limit = Some(limit);
+                        resp.pro_ai_remaining = Some((limit - used).max(0));
+                    }
+                }
+                (StatusCode::OK, Json(resp)).into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("Failed to load AI settings: {e}") })),
@@ -2084,9 +2539,9 @@ async fn clean_pack_ocr_handler(
             .into_response();
     }
 
-    let cfg = match &state.db {
-        Some(db) => db.ai_settings().get_for_user(user.id).await.unwrap_or_default(),
-        None => load_ai_config(&state.output_root),
+    let (cfg, using_internal) = match &state.db {
+        Some(db) => resolve_ai_config_for_user(db, user.id, Some(user.is_pro)).await,
+        None => (load_ai_config(&state.output_root), false),
     };
     if !cfg.is_configured() {
         return (
@@ -2094,6 +2549,30 @@ async fn clean_pack_ocr_handler(
             Json(serde_json::json!({ "error": "No AI API key configured. Click 'Connect AI' in the sidebar first." })),
         )
             .into_response();
+    }
+    if using_internal {
+        if let Some(ref db) = state.db {
+            let limit = pro_ai_daily_limit();
+            match db.consume_pro_ai_quota(user.id, limit).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "error": format!("Daily Pro AI clean-note limit ({limit}/day) reached. Try again tomorrow or connect your own API key.")
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": format!("Failed to check Pro AI quota: {e}") })),
+                    )
+                        .into_response();
+                }
+            }
+        }
     }
 
     let asset_dir = if let Some(ref db) = state.db {
