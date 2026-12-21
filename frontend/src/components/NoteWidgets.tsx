@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { BatteryCharging, Clock, Zap } from "lucide-react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Activity, BatteryCharging, Clock, Cpu, HardDrive, Pause, Play, Zap } from "lucide-react";
+import { detectDeviceRam } from "../lib/deviceRam";
 
 interface BatteryManagerLike extends EventTarget {
   level: number;
@@ -316,16 +317,679 @@ const BatteryWidget: React.FC = () => {
   );
 };
 
+interface PerformanceMemoryLike {
+  usedJSHeapSize: number;
+  totalJSHeapSize: number;
+  jsHeapSizeLimit: number;
+}
+
+interface PerformanceWithMemory extends Performance {
+  memory?: PerformanceMemoryLike;
+}
+
+interface RamSample {
+  ts: number;
+  usedMb: number;
+  totalMb: number;
+  pct: number;
+}
+
+type RamSourceKind = "android-native" | "js-heap" | "unsupported";
+
+const RAM_HISTORY_LEN = 30;
+const RAM_INTERVALS = [1000, 2000, 5000] as const;
+
+function formatMbOrGb(mb: number): string {
+  if (!Number.isFinite(mb) || mb < 0) return "--";
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${Math.round(mb)} MB`;
+}
+
+/**
+ * Interactive live RAM telemetry widget (`{{resource:ram}}`).
+ * - Android APK: exact physical system RAM via native ActivityManager (`DeviceRamPlugin`).
+ * - Chromium web: live tab JS heap via `performance.memory` (+ `navigator.deviceMemory` tier).
+ */
+const ResourceRamWidget: React.FC = () => {
+  const [samples, setSamples] = useState<RamSample[]>([]);
+  const [source, setSource] = useState<RamSourceKind | "loading">("loading");
+  const [deviceTierGb, setDeviceTierGb] = useState<number | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [intervalMs, setIntervalMs] = useState<number>(2000);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+
+  const sampleOnce = useCallback(async () => {
+    try {
+      const info = await detectDeviceRam();
+      setDeviceTierGb((prev) => prev ?? (info.source !== "estimated" ? info.tierGb : null));
+
+      if (info.source === "android-native" && info.availMb !== null && info.rawTotalGb > 0) {
+        const totalMb = Math.round(info.rawTotalGb * 1024);
+        const usedMb = Math.max(0, totalMb - info.availMb);
+        const pct = totalMb > 0 ? Math.min(100, Math.round((usedMb / totalMb) * 1000) / 10) : 0;
+        setSource("android-native");
+        setSamples((prev) => [...prev.slice(-(RAM_HISTORY_LEN - 1)), { ts: Date.now(), usedMb, totalMb, pct }]);
+        return;
+      }
+
+      const mem = (performance as PerformanceWithMemory).memory;
+      if (mem && mem.jsHeapSizeLimit > 0) {
+        const usedMb = mem.usedJSHeapSize / (1024 * 1024);
+        const totalMb = mem.jsHeapSizeLimit / (1024 * 1024);
+        const pct = Math.min(100, Math.round((usedMb / totalMb) * 1000) / 10);
+        setSource("js-heap");
+        setSamples((prev) => [...prev.slice(-(RAM_HISTORY_LEN - 1)), { ts: Date.now(), usedMb, totalMb, pct }]);
+        return;
+      }
+
+      setSource("unsupported");
+    } catch {
+      setSource("unsupported");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (paused) return;
+    let timerId: number | undefined;
+    let disposed = false;
+
+    const run = () => {
+      if (disposed || document.visibilityState === "hidden") return;
+      void sampleOnce();
+    };
+
+    run();
+    timerId = window.setInterval(run, intervalMs);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") run();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      disposed = true;
+      if (timerId !== undefined) window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [paused, intervalMs, sampleOnce]);
+
+  const latest = samples[samples.length - 1] ?? null;
+  const inspected = hoverIdx !== null && samples[hoverIdx] ? samples[hoverIdx] : latest;
+  const peakPct = useMemo(
+    () => samples.reduce((max, s) => Math.max(max, s.pct), 0),
+    [samples]
+  );
+
+  // Build responsive SVG area path scaled cleanly for visibility
+  const chart = useMemo(() => {
+    const W = 360;
+    const H = 96;
+    const padY = 8;
+    const usableH = H - padY * 2;
+    if (samples.length === 0) return { W, H, line: "", area: "", points: [] as { x: number; y: number }[] };
+
+    const maxVal = Math.max(10, Math.ceil((Math.max(...samples.map((s) => s.pct)) * 1.25) / 10) * 10);
+    const scaleMax = Math.min(100, maxVal);
+    const step = samples.length > 1 ? W / (RAM_HISTORY_LEN - 1) : 0;
+    const startX = W - (samples.length - 1) * step;
+
+    const points = samples.map((s, i) => ({
+      x: Math.round((startX + i * step) * 10) / 10,
+      y: Math.round((padY + usableH - (Math.min(scaleMax, s.pct) / scaleMax) * usableH) * 10) / 10
+    }));
+
+    const line = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x},${p.y}`).join(" ");
+    const first = points[0];
+    const last = points[points.length - 1];
+    const area = `${line} L${last.x},${H} L${first.x},${H} Z`;
+    return { W, H, line, area, points, scaleMax };
+  }, [samples]);
+
+  const handleChartPointer = (e: React.PointerEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg || chart.points.length === 0) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relX = ((e.clientX - rect.left) / rect.width) * chart.W;
+    let nearest = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < chart.points.length; i++) {
+      const dist = Math.abs(chart.points[i].x - relX);
+      if (dist < bestDist) {
+        bestDist = dist;
+        nearest = i;
+      }
+    }
+    setHoverIdx(nearest);
+  };
+
+  const cycleInterval = () => {
+    const idx = RAM_INTERVALS.indexOf(intervalMs as (typeof RAM_INTERVALS)[number]);
+    setIntervalMs(RAM_INTERVALS[(idx + 1) % RAM_INTERVALS.length]);
+  };
+
+  const currentPct = inspected?.pct ?? 0;
+  const tone =
+    source === "unsupported"
+      ? "muted"
+      : currentPct >= 80
+        ? "high"
+        : currentPct >= 55
+          ? "medium"
+          : "normal";
+
+  const sourceLabel =
+    source === "android-native"
+      ? "System RAM"
+      : source === "js-heap"
+        ? "JS Heap"
+        : source === "loading"
+          ? "Reading"
+          : "Unavailable";
+
+  const hoverAgeSecs =
+    hoverIdx !== null && latest && samples[hoverIdx]
+      ? Math.max(0, Math.round((latest.ts - samples[hoverIdx].ts) / 1000))
+      : null;
+
+  const activePoint =
+    hoverIdx !== null && chart.points[hoverIdx]
+      ? chart.points[hoverIdx]
+      : chart.points[chart.points.length - 1] ?? null;
+
+  return (
+    <span className={`note-widget ram-card ${tone}`} role="region" aria-label="Live memory monitor">
+      <span className="ram-head">
+        <span className="ram-title">
+          <Activity size={15} className="ram-icon" />
+          Memory Monitor
+        </span>
+        <span className="ram-controls">
+          <span className="ram-source-pill">{sourceLabel}</span>
+          {source !== "unsupported" && (
+            <>
+              <button
+                type="button"
+                className="ram-ctrl-btn"
+                onClick={cycleInterval}
+                title="Change refresh interval"
+                aria-label={`Refresh every ${intervalMs / 1000} seconds`}
+              >
+                {intervalMs / 1000}s
+              </button>
+              <button
+                type="button"
+                className="ram-ctrl-btn"
+                onClick={() => setPaused((p) => !p)}
+                title={paused ? "Resume live graph" : "Pause live graph"}
+                aria-label={paused ? "Resume live graph" : "Pause live graph"}
+              >
+                {paused ? <Play size={11} /> : <Pause size={11} />}
+              </button>
+            </>
+          )}
+        </span>
+      </span>
+
+      <span className="ram-readout-row">
+        <span className="ram-readout-main">
+          <span className="ram-pct">{inspected ? inspected.pct.toFixed(1) : "--"}</span>
+          <span className="ram-pct-unit">%</span>
+        </span>
+        <span className="ram-readout-sub">
+          {inspected
+            ? `${formatMbOrGb(inspected.usedMb)} / ${formatMbOrGb(inspected.totalMb)}`
+            : source === "unsupported"
+              ? "Live RAM API unavailable in this browser"
+              : "Sampling memory…"}
+          {hoverAgeSecs !== null && hoverAgeSecs > 0 ? ` · ${hoverAgeSecs}s ago` : ""}
+        </span>
+      </span>
+
+      <span className="ram-chart-wrap">
+        <svg
+          ref={svgRef}
+          className="ram-chart-svg"
+          viewBox={`0 0 ${chart.W} ${chart.H}`}
+          preserveAspectRatio="none"
+          onPointerMove={handleChartPointer}
+          onPointerDown={handleChartPointer}
+          onPointerLeave={() => setHoverIdx(null)}
+          aria-hidden="true"
+        >
+          <defs>
+            <linearGradient id="ramAreaGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--ram-accent)" stopOpacity="0.34" />
+              <stop offset="100%" stopColor="var(--ram-accent)" stopOpacity="0.02" />
+            </linearGradient>
+          </defs>
+          <line x1="0" y1="24" x2={chart.W} y2="24" className="ram-grid-line" />
+          <line x1="0" y1="56" x2={chart.W} y2="56" className="ram-grid-line" />
+          <line x1="0" y1="88" x2={chart.W} y2="88" className="ram-grid-line" />
+          {chart.area && <path d={chart.area} fill="url(#ramAreaGrad)" />}
+          {chart.line && <path d={chart.line} className="ram-line-path" />}
+          {activePoint && (
+            <>
+              {hoverIdx !== null && (
+                <line
+                  x1={activePoint.x}
+                  y1="0"
+                  x2={activePoint.x}
+                  y2={chart.H}
+                  className="ram-crosshair"
+                />
+              )}
+              <circle cx={activePoint.x} cy={activePoint.y} r="3.6" className="ram-dot" />
+            </>
+          )}
+        </svg>
+      </span>
+
+      <span className="ram-footer">
+        <span className="ev-stat">
+          <span className="ev-stat-label">Used</span>
+          <span className="ev-stat-val">{inspected ? formatMbOrGb(inspected.usedMb) : "--"}</span>
+        </span>
+        <span className="ev-stat">
+          <span className="ev-stat-label">Free</span>
+          <span className="ev-stat-val">
+            {inspected ? formatMbOrGb(Math.max(0, inspected.totalMb - inspected.usedMb)) : "--"}
+          </span>
+        </span>
+        <span className="ev-stat">
+          <span className="ev-stat-label">Peak</span>
+          <span className="ev-stat-val">{samples.length ? `${peakPct.toFixed(1)}%` : "--"}</span>
+        </span>
+        <span className="ev-stat">
+          <span className="ev-stat-label">Device</span>
+          <span className="ev-stat-val">{deviceTierGb ? `~${deviceTierGb} GB` : "--"}</span>
+        </span>
+      </span>
+    </span>
+  );
+};
+
+interface MetricSample {
+  ts: number;
+  pct: number;
+  detail: string;
+}
+
+const SparklineAreaChart: React.FC<{
+  samples: MetricSample[];
+  hoverIdx: number | null;
+  onHoverIdx: (idx: number | null) => void;
+}> = ({ samples, hoverIdx, onHoverIdx }) => {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const gradId = useId().replace(/:/g, "");
+
+  const chart = useMemo(() => {
+    const W = 360;
+    const H = 96;
+    const padY = 8;
+    const usableH = H - padY * 2;
+    if (samples.length === 0) return { W, H, line: "", area: "", points: [] as { x: number; y: number }[] };
+
+    const maxVal = Math.max(10, Math.ceil((Math.max(...samples.map((s) => s.pct)) * 1.25) / 10) * 10);
+    const scaleMax = Math.min(100, maxVal);
+    const step = samples.length > 1 ? W / (RAM_HISTORY_LEN - 1) : 0;
+    const startX = W - (samples.length - 1) * step;
+
+    const points = samples.map((s, i) => ({
+      x: Math.round((startX + i * step) * 10) / 10,
+      y: Math.round((padY + usableH - (Math.min(scaleMax, s.pct) / scaleMax) * usableH) * 10) / 10
+    }));
+
+    const line = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x},${p.y}`).join(" ");
+    const first = points[0];
+    const last = points[points.length - 1];
+    const area = `${line} L${last.x},${H} L${first.x},${H} Z`;
+    return { W, H, line, area, points };
+  }, [samples]);
+
+  const handlePointer = (e: React.PointerEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg || chart.points.length === 0) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relX = ((e.clientX - rect.left) / rect.width) * chart.W;
+    let nearest = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < chart.points.length; i++) {
+      const dist = Math.abs(chart.points[i].x - relX);
+      if (dist < bestDist) {
+        bestDist = dist;
+        nearest = i;
+      }
+    }
+    onHoverIdx(nearest);
+  };
+
+  const activePoint =
+    hoverIdx !== null && chart.points[hoverIdx]
+      ? chart.points[hoverIdx]
+      : chart.points[chart.points.length - 1] ?? null;
+
+  return (
+    <span className="ram-chart-wrap">
+      <svg
+        ref={svgRef}
+        className="ram-chart-svg"
+        viewBox={`0 0 ${chart.W} ${chart.H}`}
+        preserveAspectRatio="none"
+        onPointerMove={handlePointer}
+        onPointerDown={handlePointer}
+        onPointerLeave={() => onHoverIdx(null)}
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--ram-accent)" stopOpacity="0.34" />
+            <stop offset="100%" stopColor="var(--ram-accent)" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <line x1="0" y1="24" x2={chart.W} y2="24" className="ram-grid-line" />
+        <line x1="0" y1="56" x2={chart.W} y2="56" className="ram-grid-line" />
+        <line x1="0" y1="88" x2={chart.W} y2="88" className="ram-grid-line" />
+        {chart.area && <path d={chart.area} fill={`url(#${gradId})`} />}
+        {chart.line && <path d={chart.line} className="ram-line-path" />}
+        {activePoint && (
+          <>
+            {hoverIdx !== null && (
+              <line
+                x1={activePoint.x}
+                y1="0"
+                x2={activePoint.x}
+                y2={chart.H}
+                className="ram-crosshair"
+              />
+            )}
+            <circle cx={activePoint.x} cy={activePoint.y} r="3.6" className="ram-dot" />
+          </>
+        )}
+      </svg>
+    </span>
+  );
+};
+
+/**
+ * Interactive live CPU / main-thread load widget (`{{resource:cpu}}`).
+ * Browsers block raw OS-wide CPU%, so this measures real event-loop drift load
+ * alongside `navigator.hardwareConcurrency` (real logical core count).
+ */
+const ResourceCpuWidget: React.FC = () => {
+  const [samples, setSamples] = useState<MetricSample[]>([]);
+  const [paused, setPaused] = useState(false);
+  const [intervalMs, setIntervalMs] = useState<number>(1000);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 0 : 0;
+
+  useEffect(() => {
+    if (paused) return;
+    let timerId: number | undefined;
+    let disposed = false;
+    let expected = performance.now() + intervalMs;
+
+    const tick = () => {
+      if (disposed) return;
+      const now = performance.now();
+      if (document.visibilityState === "visible") {
+        const driftMs = Math.max(0, now - expected);
+        // Map event-loop lag (0..250ms) to a smooth 0..100% main-thread load readout.
+        const pct = Math.min(100, Math.round((driftMs / Math.max(120, intervalMs * 0.25)) * 1000) / 10);
+        setSamples((prev) => [
+          ...prev.slice(-(RAM_HISTORY_LEN - 1)),
+          { ts: Date.now(), pct, detail: `${Math.round(driftMs)} ms lag` }
+        ]);
+      }
+      expected = performance.now() + intervalMs;
+      timerId = window.setTimeout(tick, intervalMs);
+    };
+
+    timerId = window.setTimeout(tick, intervalMs);
+    return () => {
+      disposed = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [paused, intervalMs]);
+
+  const latest = samples[samples.length - 1] ?? null;
+  const inspected = hoverIdx !== null && samples[hoverIdx] ? samples[hoverIdx] : latest;
+  const avgPct = useMemo(
+    () => (samples.length ? samples.reduce((sum, s) => sum + s.pct, 0) / samples.length : 0),
+    [samples]
+  );
+  const peakPct = useMemo(() => samples.reduce((max, s) => Math.max(max, s.pct), 0), [samples]);
+  const pctVal = inspected?.pct ?? 0;
+  const tone = pctVal >= 80 ? "high" : pctVal >= 50 ? "medium" : "normal";
+  const hoverAgeSecs =
+    hoverIdx !== null && latest && samples[hoverIdx]
+      ? Math.max(0, Math.round((latest.ts - samples[hoverIdx].ts) / 1000))
+      : null;
+
+  const cycleInterval = () => {
+    const idx = RAM_INTERVALS.indexOf(intervalMs as (typeof RAM_INTERVALS)[number]);
+    setIntervalMs(RAM_INTERVALS[(idx + 1) % RAM_INTERVALS.length]);
+  };
+
+  return (
+    <span className={`note-widget ram-card cpu-card ${tone}`} role="region" aria-label="Live CPU load monitor">
+      <span className="ram-head">
+        <span className="ram-title">
+          <Cpu size={15} className="ram-icon" />
+          CPU Monitor
+        </span>
+        <span className="ram-controls">
+          <span className="ram-source-pill">Thread Load</span>
+          <button
+            type="button"
+            className="ram-ctrl-btn"
+            onClick={cycleInterval}
+            title="Change refresh interval"
+          >
+            {intervalMs / 1000}s
+          </button>
+          <button
+            type="button"
+            className="ram-ctrl-btn"
+            onClick={() => setPaused((p) => !p)}
+            title={paused ? "Resume live graph" : "Pause live graph"}
+            aria-label={paused ? "Resume live graph" : "Pause live graph"}
+          >
+            {paused ? <Play size={11} /> : <Pause size={11} />}
+          </button>
+        </span>
+      </span>
+
+      <span className="ram-readout-row">
+        <span className="ram-readout-main">
+          <span className="ram-pct">{inspected ? inspected.pct.toFixed(1) : "0.0"}</span>
+          <span className="ram-pct-unit">%</span>
+        </span>
+        <span className="ram-readout-sub">
+          {inspected ? inspected.detail : "Measuring loop lag…"}
+          {hoverAgeSecs !== null && hoverAgeSecs > 0 ? ` · ${hoverAgeSecs}s ago` : ""}
+        </span>
+      </span>
+
+      <SparklineAreaChart samples={samples} hoverIdx={hoverIdx} onHoverIdx={setHoverIdx} />
+
+      <span className="ram-footer">
+        <span className="ev-stat">
+          <span className="ev-stat-label">Cores</span>
+          <span className="ev-stat-val">{cores || "--"}</span>
+        </span>
+        <span className="ev-stat">
+          <span className="ev-stat-label">Avg</span>
+          <span className="ev-stat-val">{samples.length ? `${avgPct.toFixed(1)}%` : "--"}</span>
+        </span>
+        <span className="ev-stat">
+          <span className="ev-stat-label">Peak</span>
+          <span className="ev-stat-val">{samples.length ? `${peakPct.toFixed(1)}%` : "--"}</span>
+        </span>
+        <span className="ev-stat">
+          <span className="ev-stat-label">State</span>
+          <span className="ev-stat-val">{paused ? "Paused" : "Live"}</span>
+        </span>
+      </span>
+    </span>
+  );
+};
+
+interface StorageInfo {
+  status: "loading" | "ready" | "unsupported";
+  usedMb: number;
+  quotaMb: number;
+  pct: number;
+}
+
+/** Live device/app storage widget (`{{resource:storage}}` / `{{resource:memory}}`). */
+const ResourceStorageWidget: React.FC = () => {
+  const [info, setInfo] = useState<StorageInfo>({
+    status: "loading",
+    usedMb: 0,
+    quotaMb: 0,
+    pct: 0
+  });
+
+  const refresh = useCallback(async () => {
+    try {
+      if (!navigator.storage || typeof navigator.storage.estimate !== "function") {
+        setInfo({ status: "unsupported", usedMb: 0, quotaMb: 0, pct: 0 });
+        return;
+      }
+      const est = await navigator.storage.estimate();
+      const usage = est.usage ?? 0;
+      const quota = est.quota ?? 0;
+      const usedMb = usage / (1024 * 1024);
+      const quotaMb = quota / (1024 * 1024);
+      const pct = quota > 0 ? Math.min(100, Math.round((usage / quota) * 1000) / 10) : 0;
+      setInfo({ status: "ready", usedMb, quotaMb, pct });
+    } catch {
+      setInfo({ status: "unsupported", usedMb: 0, quotaMb: 0, pct: 0 });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 10_000);
+    return () => window.clearInterval(id);
+  }, [refresh]);
+
+  const tone =
+    info.status !== "ready"
+      ? "muted"
+      : info.pct >= 85
+        ? "high"
+        : info.pct >= 60
+          ? "medium"
+          : "normal";
+  const freeMb = Math.max(0, info.quotaMb - info.usedMb);
+
+  return (
+    <span className={`note-widget ram-card storage-card ${tone}`} role="region" aria-label="Storage memory monitor">
+      <span className="ram-head">
+        <span className="ram-title">
+          <HardDrive size={15} className="ram-icon" />
+          Storage Memory
+        </span>
+        <span className="ram-controls">
+          <span className="ram-source-pill">
+            {info.status === "ready" ? "App Quota" : info.status === "loading" ? "Reading" : "Unavailable"}
+          </span>
+          {info.status === "ready" && (
+            <button
+              type="button"
+              className="ram-ctrl-btn"
+              onClick={() => void refresh()}
+              title="Refresh storage usage"
+            >
+              Sync
+            </button>
+          )}
+        </span>
+      </span>
+
+      <span className="ram-readout-row">
+        <span className="ram-readout-main">
+          <span className="ram-pct">{info.status === "ready" ? formatMbOrGb(info.usedMb).split(" ")[0] : "--"}</span>
+          <span className="ram-pct-unit">
+            {info.status === "ready" ? formatMbOrGb(info.usedMb).split(" ")[1] : ""}
+          </span>
+        </span>
+        <span className="ram-readout-sub">
+          {info.status === "ready"
+            ? `${info.pct.toFixed(1)}% of ${formatMbOrGb(info.quotaMb)}`
+            : info.status === "loading"
+              ? "Checking quota…"
+              : "Storage estimate unavailable"}
+        </span>
+      </span>
+
+      <span className="storage-bar-track" aria-hidden="true">
+        <span
+          className="storage-bar-fill"
+          style={{ width: `${Math.max(info.usedMb > 0 ? 2 : 0, info.pct)}%` }}
+        />
+      </span>
+
+      <span className="ram-footer">
+        <span className="ev-stat">
+          <span className="ev-stat-label">Used</span>
+          <span className="ev-stat-val">{info.status === "ready" ? formatMbOrGb(info.usedMb) : "--"}</span>
+        </span>
+        <span className="ev-stat">
+          <span className="ev-stat-label">Free</span>
+          <span className="ev-stat-val">{info.status === "ready" ? formatMbOrGb(freeMb) : "--"}</span>
+        </span>
+        <span className="ev-stat">
+          <span className="ev-stat-label">Quota</span>
+          <span className="ev-stat-val">{info.status === "ready" ? formatMbOrGb(info.quotaMb) : "--"}</span>
+        </span>
+      </span>
+    </span>
+  );
+};
+
+/** All-in-one Resource Pack (`{{resource:pack}}` / `{{resource:all}}`): CPU + RAM + Storage. */
+const ResourcePackWidget: React.FC = () => (
+  <span className="resource-pack-grid" role="group" aria-label="System resource pack">
+    <ResourceCpuWidget />
+    <ResourceRamWidget />
+    <ResourceStorageWidget />
+  </span>
+);
+
 export const NoteWidget: React.FC<{ name: string }> = ({ name }) => {
   const normalized = name.trim().toLowerCase();
   if (normalized === "clock1") return <Clock1Widget />;
   if (normalized === "clock2") return <Clock2Widget />;
   if (normalized === "battery" || normalized === "battery1") return <BatteryWidget />;
+  if (normalized === "resource:ram" || normalized === "ram") return <ResourceRamWidget />;
+  if (normalized === "resource:cpu" || normalized === "cpu") return <ResourceCpuWidget />;
+  if (
+    normalized === "resource:storage" ||
+    normalized === "resource:memory" ||
+    normalized === "resource:disk" ||
+    normalized === "storage"
+  ) {
+    return <ResourceStorageWidget />;
+  }
+  if (
+    normalized === "resource:pack" ||
+    normalized === "resource:all" ||
+    normalized === "resource:system"
+  ) {
+    return <ResourcePackWidget />;
+  }
 
   return (
     <span className="note-widget-unknown" title={`Unknown widget "${name}"`}>
       <Clock size={12} />
-      {`{{widget:${name}}}`}
+      {`{{${normalized.startsWith("resource:") ? normalized : `widget:${name}`}}}`}
     </span>
   );
 };

@@ -2120,6 +2120,7 @@ async fn load_database_note_markdown(
         .ok_or_else(|| "Invalid standalone note path".to_string())?;
     let file_path = path.to_string_lossy().into_owned();
     let legacy_markdown = detail.notes_md.clone();
+    let has_legacy_markdown = !legacy_markdown.is_empty();
 
     let markdown = match tokio::fs::read_to_string(&path).await {
         Ok(markdown) => markdown,
@@ -2137,7 +2138,7 @@ async fn load_database_note_markdown(
         Err(error) => return Err(format!("Could not read Markdown note: {error}")),
     };
 
-    if !legacy_markdown.is_empty() || detail.file_path.as_deref() != Some(file_path.as_str()) {
+    if has_legacy_markdown || detail.file_path.as_deref() != Some(file_path.as_str()) {
         if !db
             .clear_custom_note_body_for_owner(owner_id, &detail.metadata.video_id, &file_path)
             .await
@@ -3381,7 +3382,7 @@ async fn delete_pack(
                     .into_response()
             }
         };
-        match db.delete_pack_for_owner(user.id, &video_id).await {
+        return match db.delete_pack_for_owner(user.id, &video_id).await {
             Ok(true) => {
                 if is_custom_note {
                     if let Some(markdown_path) =

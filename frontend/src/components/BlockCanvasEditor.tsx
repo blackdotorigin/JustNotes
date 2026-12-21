@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   BatteryCharging,
   CheckSquare,
   ChevronDown,
@@ -93,6 +94,7 @@ const BLOCK_OPTIONS: BlockOption[] = [
   { id: "clock1", label: "Clock 1 (OnePlus Stacked)", description: "Medium OnePlus-style stacked clock (HH / MM)", icon: <Clock size={15} />, insert: "{{widget:clock1}}" },
   { id: "clock2", label: "Clock 2 (OnePlus Wide)", description: "Medium OnePlus-style wide clock (HH:MM)", icon: <Clock size={15} />, insert: "{{widget:clock2}}" },
   { id: "battery", label: "EV Battery", description: "Medium EV-style battery pack gauge", icon: <BatteryCharging size={15} />, insert: "{{widget:battery}}" },
+  { id: "resource-pack", label: "Resource Pack", description: "CPU + RAM + Storage live dashboard ({{resource:pack}})", icon: <Activity size={15} />, insert: "{{resource:pack}}" },
   { id: "link", label: "Link to note", description: "Insert [[wiki-link]] to another note", icon: <Link2 size={15} />, triggerLink: true },
   { id: "divider", label: "Divider", description: "Horizontal separator line", icon: <Minus size={15} />, insert: "---" }
 ];

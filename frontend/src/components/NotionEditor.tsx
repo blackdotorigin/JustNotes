@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   BatteryCharging,
   CheckSquare,
   Clock,
@@ -165,6 +166,13 @@ const SLASH_COMMANDS: SlashCommand[] = [
     description: "Medium EV-style battery pack gauge",
     icon: <BatteryCharging size={15} />,
     insert: "{{widget:battery}}\n"
+  },
+  {
+    id: "resource-pack",
+    label: "Resource Pack",
+    description: "CPU + RAM + Storage live dashboard ({{resource:pack}})",
+    icon: <Activity size={15} />,
+    insert: "{{resource:pack}}\n"
   },
   {
     id: "audio",

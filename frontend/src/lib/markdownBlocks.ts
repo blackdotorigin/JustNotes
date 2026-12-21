@@ -32,13 +32,16 @@ const CALLOUT_RE = /^\s*>\s*\[!(NOTE|TIP|WARNING|CAUTION)\]/i;
 const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/;
 const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+\.)\s+/;
 const CHECKLIST_ITEM_RE = /^\s*[-*+]\s+\[[ xX]\]/;
-const WIDGET_LINE_RE = /^\s*\{\{\s*widget\s*:\s*([a-z0-9_-]+)\s*\}\}\s*$/i;
+const WIDGET_LINE_RE = /^\s*\{\{\s*(?:widget|resource)\s*:\s*([a-z0-9_-]+)\s*\}\}\s*$/i;
 const MEDIA_LINE_RE = /^\s*!\[[^\]]*\]\([^)]+\)\s*$/;
 const LEGACY_PDF_LINK_RE = /^\s*\[Open PDF:[^\]]*\]\(justnotes-local-file:[^)]+\)\s*$/i;
 
 export function extractWidgetName(markdown: string): string | null {
-  const match = markdown.match(WIDGET_LINE_RE);
-  return match ? match[1].toLowerCase() : null;
+  const match = markdown.match(/^\s*\{\{\s*(widget|resource)\s*:\s*([a-z0-9_-]+)\s*\}\}\s*$/i);
+  if (!match) return null;
+  const ns = match[1].toLowerCase();
+  const id = match[2].toLowerCase();
+  return ns === "resource" ? `resource:${id}` : id;
 }
 
 export function classifyBlock(markdown: string): BlockKind {

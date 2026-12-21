@@ -545,6 +545,13 @@ function transformWikiLinks(md: string): string {
                 const widget = String(rawWidget).trim().toLowerCase();
                 return `[${widget}](${WIDGET_PREFIX}${encodeURIComponent(widget)})`;
               }
+            )
+            .replace(
+              /\{\{\s*resource\s*:\s*([a-z0-9_-]+)\s*\}\}/gi,
+              (_, rawResource) => {
+                const resource = String(rawResource).trim().toLowerCase();
+                return `[resource:${resource}](${WIDGET_PREFIX}${encodeURIComponent(`resource:${resource}`)})`;
+              }
             );
         })
         .join("");
