@@ -22,8 +22,83 @@ import type {
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "justnotes-auth-token";
+const API_BASE_STORAGE_KEY = "justnotes-api-base";
+const DEFAULT_MOBILE_API_BASE = "https://justnotes-0a1s.onrender.com";
 
 let unauthorizedHandler: (() => void) | null = null;
+
+export function isCapacitorShell(): boolean {
+  try {
+    const cap = (window as Window & { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+    if (cap && typeof cap.isNativePlatform === "function") {
+      return Boolean(cap.isNativePlatform());
+    }
+    return window.location.protocol === "capacitor:";
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeApiBaseUrl(raw: string): string {
+  let clean = raw.trim();
+  if (!clean) return "";
+  if (!/^https?:\/\//i.test(clean)) {
+    const isLocalHost = /^(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(
+      clean
+    );
+    clean = `${isLocalHost ? "http" : "https"}://${clean}`;
+  }
+  return clean.replace(/\/+$/, "").replace(/\/api$/i, "");
+}
+
+export function getApiBaseUrl(): string {
+  try {
+    const stored = window.localStorage.getItem(API_BASE_STORAGE_KEY);
+    if (stored && stored.trim()) {
+      return normalizeApiBaseUrl(stored);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  const envBase = import.meta.env.VITE_API_BASE_URL;
+  if (typeof envBase === "string" && envBase.trim()) {
+    return normalizeApiBaseUrl(envBase);
+  }
+  if (isCapacitorShell()) {
+    return DEFAULT_MOBILE_API_BASE;
+  }
+  return "";
+}
+
+export function setApiBaseUrl(raw: string): string {
+  const normalized = normalizeApiBaseUrl(raw);
+  try {
+    if (normalized) {
+      window.localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
+    } else {
+      window.localStorage.removeItem(API_BASE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return normalized;
+}
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getApiBaseUrl();
+  if (!base) return path;
+  return `${base}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
+function isCrossOriginUrl(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    return new URL(url).origin !== window.location.origin;
+  } catch {
+    return true;
+  }
+}
 
 export function setUnauthorizedHandler(fn: (() => void) | null): void {
   unauthorizedHandler = fn;
@@ -88,9 +163,17 @@ async function jsonFetch<T>(
   init?: RequestInit,
   options?: { skipAuthRedirect?: boolean }
 ): Promise<T> {
-  const res = await fetch(url, {
+  const resolvedUrl = apiUrl(url);
+  if (isCapacitorShell() && !getApiBaseUrl()) {
+    throw new HttpError(
+      0,
+      "Please enter your JustNotes server URL above before signing in."
+    );
+  }
+  const crossOrigin = isCrossOriginUrl(resolvedUrl);
+  const res = await fetch(resolvedUrl, {
     ...init,
-    credentials: "include",
+    credentials: crossOrigin ? "omit" : "include",
     headers: authHeaders(init?.headers)
   });
   if (!res.ok) {
@@ -108,7 +191,9 @@ async function jsonFetch<T>(
     throw new HttpError(
       res.status,
       /^\s*<(?:!doctype\s+html|html\b)/i.test(text)
-        ? `Unexpected server response (HTTP ${res.status})`
+        ? isCapacitorShell()
+          ? "Server returned HTML instead of JSON. Check your JustNotes Server URL."
+          : `Unexpected server response (HTTP ${res.status})`
         : parseErrorText(text, res.status),
     );
   }
@@ -150,9 +235,10 @@ export function loginAccount(payload: {
 
 export async function logoutAccount(): Promise<void> {
   try {
-    await fetch("/api/auth/logout", {
+    const url = apiUrl("/api/auth/logout");
+    await fetch(url, {
       method: "POST",
-      credentials: "include",
+      credentials: isCrossOriginUrl(url) ? "omit" : "include",
       headers: authHeaders()
     });
   } catch {
@@ -342,16 +428,16 @@ export async function uploadChunk(
   chunk: Blob,
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(
-    `/api/uploads/${encodeURIComponent(uploadId)}/chunks/${chunkIndex}`,
-    {
-      method: "PUT",
-      credentials: "include",
-      headers: authHeaders({ "Content-Type": "application/octet-stream" }),
-      body: chunk,
-      signal
-    }
+  const chunkUrl = apiUrl(
+    `/api/uploads/${encodeURIComponent(uploadId)}/chunks/${chunkIndex}`
   );
+  const res = await fetch(chunkUrl, {
+    method: "PUT",
+    credentials: isCrossOriginUrl(chunkUrl) ? "omit" : "include",
+    headers: authHeaders({ "Content-Type": "application/octet-stream" }),
+    body: chunk,
+    signal
+  });
   if (!res.ok) {
     const text = await res.text();
     if (res.status === 401) {
@@ -377,9 +463,10 @@ export function completeChunkUpload(
 
 export async function abortChunkUpload(uploadId: string): Promise<void> {
   try {
-    await fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, {
+    const url = apiUrl(`/api/uploads/${encodeURIComponent(uploadId)}`);
+    await fetch(url, {
       method: "DELETE",
-      credentials: "include",
+      credentials: isCrossOriginUrl(url) ? "omit" : "include",
       headers: authHeaders()
     });
   } catch {

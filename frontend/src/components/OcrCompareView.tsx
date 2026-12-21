@@ -1,5 +1,6 @@
 import React from "react";
 import { Sparkles } from "lucide-react";
+import { apiUrl } from "../api";
 import type { FrameInfo } from "../types";
 
 interface Props {
@@ -43,7 +44,7 @@ export const OcrCompareView: React.FC<Props> = ({ videoId, frames }) => {
           </div>
           <div style={{ padding: 12, borderBottom: "1px solid var(--border)" }}>
             <img
-              src={`/assets/${encodeURIComponent(videoId)}/${f.rel_path}`}
+              src={apiUrl(`/assets/${encodeURIComponent(videoId)}/${f.rel_path}`)}
               alt={f.filename}
               style={{ maxWidth: "100%", maxHeight: 280, borderRadius: 6, display: "block" }}
               loading="lazy"

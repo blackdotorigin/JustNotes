@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { AlertTriangle, Check, Copy, FileText, Info, Lightbulb, Plus, Table2, X } from "lucide-react";
+import { apiUrl } from "../api";
 import type { PackSummary } from "../types";
 
 interface Props {
@@ -192,9 +193,9 @@ export const MarkdownRenderer: React.FC<Props> = ({
         return src;
       }
       if (videoId && !isCustomNote) {
-        return `/assets/${encodeURIComponent(videoId)}/${src}`;
+        return apiUrl(`/assets/${encodeURIComponent(videoId)}/${src}`);
       }
-      return `/assets/${src}`;
+      return apiUrl(`/assets/${src}`);
     };
   }, [videoId, isCustomNote]);
 

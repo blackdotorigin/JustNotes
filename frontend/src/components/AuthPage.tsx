@@ -14,7 +14,14 @@ import {
   PenTool,
   Star
 } from "lucide-react";
-import { loginAccount, registerAccount, setAuthToken } from "../api";
+import {
+  getApiBaseUrl,
+  isCapacitorShell,
+  loginAccount,
+  registerAccount,
+  setApiBaseUrl,
+  setAuthToken
+} from "../api";
 import type { AuthUser, ThemeId } from "../types";
 
 interface AuthPageProps {
@@ -36,6 +43,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   onAuthenticated
 }) => {
   const [mode, setMode] = useState<"login" | "register">("login");
+  const [showServerField, setShowServerField] = useState(false);
+  const [serverUrl, setServerUrl] = useState(() => getApiBaseUrl());
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -53,6 +62,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     setError(null);
 
     const cleanEmail = email.trim();
+    if (showServerField) {
+      setApiBaseUrl(serverUrl);
+    }
+    if (isCapacitorShell() && !getApiBaseUrl()) {
+      setShowServerField(true);
+      setError("Please enter your JustNotes Server URL (e.g. https://justnotes-0a1s.onrender.com).");
+      return;
+    }
     if (!cleanEmail) {
       setError("Please enter your email address.");
       return;
@@ -328,6 +345,23 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           )}
 
           <form className="vn-auth-form" onSubmit={(e) => void handleSubmit(e)}>
+            {showServerField && (
+              <div className="vn-field-card">
+                <label htmlFor="vn-server-url">Server URL</label>
+                <input
+                  id="vn-server-url"
+                  type="text"
+                  inputMode="url"
+                  placeholder="https://your-justnotes-server.com"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  value={serverUrl}
+                  onChange={(e) => setServerUrl(e.target.value)}
+                  disabled={loading}
+                />
+              </div>
+            )}
+
             {mode === "register" && (
               <div className="vn-field-card">
                 <label htmlFor="vn-name">Full name</label>
@@ -407,6 +441,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             >
               {mode === "login" ? "Create an account" : "Sign in"}
             </button>
+            {!showServerField && (
+              <>
+                {" · "}
+                <button type="button" onClick={() => setShowServerField(true)}>
+                  Server URL
+                </button>
+              </>
+            )}
           </p>
 
           <p className="vn-meta-foot">
