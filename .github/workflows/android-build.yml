@@ -59,7 +59,7 @@ jobs:
       - name: Cache Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          cache-cleanup: try-all
+          cache-cleanup: on-success
 
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
