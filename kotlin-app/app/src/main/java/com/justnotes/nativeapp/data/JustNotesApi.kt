@@ -131,11 +131,13 @@ class JustNotesApi {
         parseAuthResponse(json)
     }
 
-    suspend fun logout(baseUrl: String, token: String) = withContext(Dispatchers.IO) {
-        runCatching {
-            val normalized = normalizeBaseUrl(baseUrl)
-            val url = buildUrl(normalized, listOf("api", "auth", "logout"))
-            executeRaw(url, method = "POST", token = token, payload = JSONObject())
+    suspend fun logout(baseUrl: String, token: String) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val normalized = normalizeBaseUrl(baseUrl)
+                val url = buildUrl(normalized, listOf("api", "auth", "logout"))
+                executeRaw(url, method = "POST", token = token, payload = JSONObject())
+            }
         }
     }
 
@@ -193,22 +195,25 @@ class JustNotesApi {
         id: String,
         title: String,
         content: String
-    ) = withContext(Dispatchers.IO) {
-        val normalized = normalizeBaseUrl(baseUrl)
-        val url = buildUrl(normalized, listOf("api", "packs", id))
-        val body = JSONObject()
-            .put("section", "notes")
-            .put("title", title)
-            .put("content", content)
-        executeJsonObject(url, method = "PUT", token = token, payload = body)
+    ) {
+        withContext(Dispatchers.IO) {
+            val normalized = normalizeBaseUrl(baseUrl)
+            val url = buildUrl(normalized, listOf("api", "packs", id))
+            val body = JSONObject()
+                .put("section", "notes")
+                .put("title", title)
+                .put("content", content)
+            executeJsonObject(url, method = "PUT", token = token, payload = body)
+        }
     }
 
-    suspend fun deleteNote(baseUrl: String, token: String, id: String) =
+    suspend fun deleteNote(baseUrl: String, token: String, id: String) {
         withContext(Dispatchers.IO) {
             val normalized = normalizeBaseUrl(baseUrl)
             val url = buildUrl(normalized, listOf("api", "packs", id))
             executeJsonObject(url, method = "DELETE", token = token, payload = null)
         }
+    }
 
     private fun buildUrl(
         baseUrl: String,
