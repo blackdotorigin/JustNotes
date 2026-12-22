@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Eraser, Highlighter, Pointer, X } from "lucide-react";
+import { mapStylusPressure } from "../lib/canvasGeometry";
 
 type ProjectorTool = "laser" | "highlighter";
 
@@ -260,7 +261,7 @@ export const ProjectorOverlay: React.FC<Props> = ({ onClose }) => {
     activePointerIdRef.current = e.pointerId;
 
     const now = performance.now();
-    const pressure = e.pointerType === "pen" && e.pressure > 0 ? e.pressure : 0.5;
+    const pressure = e.pointerType === "pen" && e.pressure > 0 ? mapStylusPressure(e.pressure) : 0.5;
     const stroke: ProjectorStroke = {
       id: ++strokeIdRef.current,
       tool: toolRef.current,
@@ -298,7 +299,7 @@ export const ProjectorOverlay: React.FC<Props> = ({ onClose }) => {
       const docY = s.clientY + window.scrollY;
       const prev = stroke.points[stroke.points.length - 1];
       if (prev && Math.hypot(docX - prev.docX, docY - prev.docY) < 1.5) continue;
-      const pressure = s.pointerType === "pen" && s.pressure > 0 ? s.pressure : 0.5;
+      const pressure = s.pointerType === "pen" && s.pressure > 0 ? mapStylusPressure(s.pressure) : 0.5;
       stroke.points.push({ docX, docY, time: now, pressure });
     }
     tipRef.current = { x: e.clientX, y: e.clientY };

@@ -289,6 +289,19 @@ export function hasPressureData(el: CanvasElement): boolean {
 }
 
 /**
+ * Stylus pressure sensitivity boost (> 1 makes light strokes fuller without
+ * clipping heavy strokes). At 1.4, p^(1/1.4) raises typical writing pressure
+ * (~0.30) by ~40% while preserving the full [0, 1] dynamic range.
+ */
+export const STYLUS_PRESSURE_SENSITIVITY = 1.4;
+
+/** Maps normalized stylus pressure in [0, 1] through the sensitivity curve. */
+export function mapStylusPressure(pressure: number): number {
+  const clamped = Math.max(0.05, Math.min(1, Number.isFinite(pressure) ? pressure : 0.5));
+  return Math.max(0.05, Math.min(1, Math.pow(clamped, 1 / STYLUS_PRESSURE_SENSITIVITY)));
+}
+
+/**
  * Builds a smooth, closed variable-width ink outline SVG path from pressure-tagged
  * points. Works generically with any W3C Pointer Events graphic tablet / stylus
  * (Wacom, Huion, XP-Pen, Apple Pencil, Samsung S Pen, Surface Pen, etc.).
@@ -298,7 +311,7 @@ export function buildPressureFreehandPath(el: CanvasElement): string {
   if (pts.length === 0) return "";
   if (pts.length === 1) {
     const p = pts[0];
-    const r = Math.max(0.8, el.strokeWidth * (0.28 + (p.pressure ?? 0.5) * 0.92));
+    const r = Math.max(0.8, el.strokeWidth * (0.28 + mapStylusPressure(p.pressure ?? 0.5) * 0.92));
     const cx = el.x + p.x;
     const cy = el.y + p.y;
     return `M ${(cx - r).toFixed(1)} ${cy.toFixed(1)} A ${r.toFixed(1)} ${r.toFixed(1)} 0 1 0 ${(cx + r).toFixed(1)} ${cy.toFixed(1)} A ${r.toFixed(1)} ${r.toFixed(1)} 0 1 0 ${(cx - r).toFixed(1)} ${cy.toFixed(1)} Z`;
@@ -324,7 +337,7 @@ export function buildPressureFreehandPath(el: CanvasElement): string {
     const nx = -dy;
     const ny = dx;
 
-    const pNorm = Math.max(0.05, Math.min(1, curr.pressure ?? 0.5));
+    const pNorm = mapStylusPressure(curr.pressure ?? 0.5);
     // Subtle start/end taper keeps pen lifts crisp.
     const edgeTaper =
       pts.length > 4
