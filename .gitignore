@@ -9,7 +9,7 @@ frontend/dist/
 .vite/
 
 # App data & media caches
-data/
+/data/
 YouTube-Learning/
 output/
 *.webm
