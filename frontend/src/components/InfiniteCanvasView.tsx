@@ -284,6 +284,7 @@ export const InfiniteCanvasView: React.FC<Props> = ({
   // Universal graphic tablet / stylus state (Wacom, Huion, XP-Pen, Apple Pencil, S Pen, Surface Pen, etc.)
   const activePenIdRef = useRef<number | null>(null);
   const lastPenTimeRef = useRef<number>(0);
+  const lastPointerTypeRef = useRef<string>("");
 
   const renderProjectorFrame = useCallback(() => {
     projectorRafRef.current = null;
@@ -1232,6 +1233,7 @@ export const InfiniteCanvasView: React.FC<Props> = ({
     ) {
       return;
     }
+    lastPointerTypeRef.current = e.pointerType;
 
     if (editing) commitEditing();
 
@@ -1934,6 +1936,19 @@ export const InfiniteCanvasView: React.FC<Props> = ({
   };
 
   const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Disable double-click-to-type while drawing/erasing/projecting/panning or when using a stylus
+    // so rapid pen taps (e.g. dotting i's or short strokes) never open the inline text editor.
+    if (
+      tool === "draw" ||
+      tool === "eraser" ||
+      tool === "projector" ||
+      tool === "hand" ||
+      lastPointerTypeRef.current === "pen" ||
+      activePenIdRef.current !== null ||
+      (lastPenTimeRef.current > 0 && performance.now() - lastPenTimeRef.current < 1500)
+    ) {
+      return;
+    }
     const stage = stageRef.current;
     if (!stage) return;
     const rect = stage.getBoundingClientRect();
