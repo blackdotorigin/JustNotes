@@ -1,11 +1,14 @@
 package com.justnotes.nativeapp.data
 
-import com.google.gson.annotations.SerializedName
+import java.io.IOException
 
 data class User(
     val id: String,
     val email: String,
-    @SerializedName("display_name") val displayName: String
+    val displayName: String,
+    val role: String = "user",
+    val isPro: Boolean = false,
+    val isActive: Boolean = true
 )
 
 data class AuthResponse(
@@ -13,33 +16,49 @@ data class AuthResponse(
     val user: User
 )
 
-data class UserResponse(val user: User)
-
 data class NoteSummary(
-    @SerializedName("video_id") val id: String,
+    val id: String,
     val title: String,
     val channel: String? = null,
-    @SerializedName("processed_at") val updatedAt: String? = null,
-    @SerializedName("is_custom_note") val isCustomNote: Boolean = false
+    val updatedAt: String? = null,
+    val frameCount: Int = 0,
+    val durationSecs: Double = 0.0,
+    val isCustomNote: Boolean = false
 )
 
-data class NoteMetadata(val title: String? = null)
+data class NoteMetadata(
+    val id: String = "",
+    val title: String = "",
+    val channel: String? = null,
+    val sourceUrl: String? = null,
+    val updatedAt: String? = null,
+    val status: String? = null
+)
 
 data class NoteDetail(
-    val metadata: NoteMetadata? = null,
-    @SerializedName("notes_md") val content: String = ""
+    val id: String,
+    val metadata: NoteMetadata,
+    val content: String = "",
+    val diagramsMd: String = "",
+    val codeSnippetsMd: String = "",
+    val isCustomNote: Boolean = false
 )
 
-data class CreateNoteRequest(val title: String, val content: String)
-
-data class UpdateNoteRequest(
-    val section: String = "notes",
-    val content: String,
-    val title: String
+data class HealthStatus(
+    val ok: Boolean,
+    val normalizedUrl: String,
+    val message: String
 )
 
-data class UpdateNoteResponse(val status: String)
+data class SavedSession(
+    val baseUrl: String,
+    val token: String
+)
 
-data class ApiError(val error: String? = null)
-
-data class SavedSession(val baseUrl: String, val token: String)
+class ApiException(
+    val statusCode: Int,
+    override val message: String,
+    cause: Throwable? = null
+) : IOException(message, cause) {
+    val isUnauthorized: Boolean get() = statusCode == 401
+}

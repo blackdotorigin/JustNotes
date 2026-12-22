@@ -290,10 +290,11 @@ export function hasPressureData(el: CanvasElement): boolean {
 
 /**
  * Stylus pressure sensitivity boost (> 1 makes light strokes fuller without
- * clipping heavy strokes). At 1.4, p^(1/1.4) raises typical writing pressure
- * (~0.30) by ~40% while preserving the full [0, 1] dynamic range.
+ * clipping heavy strokes). Previously 1.4; increased another 40% to 1.96
+ * (1.4 * 1.4) so light writing pressure registers noticeably fuller lines
+ * without needing to press hard, while preserving the full [0, 1] range.
  */
-export const STYLUS_PRESSURE_SENSITIVITY = 1.4;
+export const STYLUS_PRESSURE_SENSITIVITY = 1.96;
 
 /** Maps normalized stylus pressure in [0, 1] through the sensitivity curve. */
 export function mapStylusPressure(pressure: number): number {

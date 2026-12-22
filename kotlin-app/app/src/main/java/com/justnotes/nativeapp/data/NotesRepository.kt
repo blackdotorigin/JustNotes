@@ -6,13 +6,38 @@ class NotesRepository(
 ) {
     suspend fun restore(): Pair<SavedSession, User>? {
         val session = sessions.read() ?: return null
-        return session to api.currentUser(session.baseUrl, session.token).user
+        val normalized = runCatching { api.normalizeBaseUrl(session.baseUrl) }
+            .getOrDefault(SessionStore.DEFAULT_API_BASE_URL)
+        return try {
+            val user = api.currentUser(normalized, session.token)
+            if (normalized != session.baseUrl) {
+                sessions.save(normalized, session.token)
+            }
+            SavedSession(normalized, session.token) to user
+        } catch (error: ApiException) {
+            if (error.isUnauthorized || error.statusCode == 403) {
+                // Stale/revoked token — clear silently so user sees a clean sign-in screen.
+                sessions.clear()
+                null
+            } else {
+                throw error
+            }
+        }
     }
 
-    suspend fun signIn(baseUrl: String, email: String, password: String): AuthResponse {
-        val auth = api.login(baseUrl, email.trim(), password)
-        sessions.save(baseUrl.trim().trimEnd('/'), auth.token)
-        return auth
+    suspend fun checkHealth(baseUrl: String): HealthStatus {
+        val status = api.health(baseUrl)
+        if (status.ok) {
+            sessions.saveBaseUrl(status.normalizedUrl)
+        }
+        return status
+    }
+
+    suspend fun signIn(baseUrl: String, email: String, password: String): Pair<String, AuthResponse> {
+        val normalized = api.normalizeBaseUrl(baseUrl)
+        val auth = api.login(normalized, email.trim(), password)
+        sessions.save(normalized, auth.token)
+        return normalized to auth
     }
 
     suspend fun signUp(
@@ -20,18 +45,31 @@ class NotesRepository(
         email: String,
         password: String,
         displayName: String
-    ): AuthResponse {
-        val auth = api.register(baseUrl, email.trim(), password, displayName.trim())
-        sessions.save(baseUrl.trim().trimEnd('/'), auth.token)
-        return auth
+    ): Pair<String, AuthResponse> {
+        val normalized = api.normalizeBaseUrl(baseUrl)
+        val auth = api.register(normalized, email.trim(), password, displayName.trim())
+        sessions.save(normalized, auth.token)
+        return normalized to auth
     }
 
-    suspend fun signOut() = sessions.clear()
+    suspend fun signOut(baseUrl: String?, token: String?) {
+        if (!baseUrl.isNullOrBlank() && !token.isNullOrBlank()) {
+            api.logout(baseUrl, token)
+        }
+        sessions.clear()
+    }
 
     suspend fun lastBaseUrl(): String = sessions.lastBaseUrl()
 
+    suspend fun readTheme(): String = sessions.readTheme()
+
+    suspend fun saveTheme(theme: String) = sessions.saveTheme(theme)
+
     suspend fun listNotes(baseUrl: String, token: String): List<NoteSummary> =
         api.listNotes(baseUrl, token)
+
+    suspend fun searchNotes(baseUrl: String, token: String, query: String): List<NoteSummary> =
+        api.searchNotes(baseUrl, token, query)
 
     suspend fun getNote(baseUrl: String, token: String, id: String): NoteDetail =
         api.getNote(baseUrl, token, id)
@@ -50,4 +88,7 @@ class NotesRepository(
         title: String,
         content: String
     ) = api.updateNote(baseUrl, token, id, title, content)
+
+    suspend fun deleteNote(baseUrl: String, token: String, id: String) =
+        api.deleteNote(baseUrl, token, id)
 }
