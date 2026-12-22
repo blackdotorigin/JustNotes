@@ -156,6 +156,59 @@ struct CalendarResponse {
     days: HashMap<String, CalendarDay>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CanvasBoardRecord {
+    id: String,
+    name: String,
+    elements: serde_json::Value,
+    viewport: serde_json::Value,
+    #[serde(default = "default_grid_mode")]
+    grid_mode: String,
+    #[serde(default = "default_true")]
+    sketch_mode: bool,
+    #[serde(default)]
+    snap_to_grid: bool,
+    #[serde(default)]
+    updated_at: String,
+}
+
+fn default_grid_mode() -> String {
+    "dots".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+struct CanvasBoardsResponse {
+    boards: Vec<CanvasBoardRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CanvasAssetMeta {
+    id: String,
+    name: String,
+    content_type: String,
+    byte_size: i32,
+    created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CanvasAssetsResponse {
+    assets: Vec<CanvasAssetMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadCanvasAssetRequest {
+    name: String,
+    content_type: String,
+    data_base64: String,
+}
+
 #[derive(Debug, Serialize)]
 struct AiSettingsResponse {
     provider: String,
@@ -427,6 +480,23 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/notes", post(create_note))
         .route("/api/calendar", get(get_calendar))
         .route("/api/calendar/{date}", put(save_calendar_day))
+        .route("/api/canvases", get(get_canvases))
+        .route(
+            "/api/canvases/{id}",
+            put(save_canvas_board)
+                .delete(delete_canvas_board)
+                .layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
+        .route(
+            "/api/canvas-assets",
+            get(list_canvas_assets)
+                .post(upload_canvas_asset)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
+        .route(
+            "/api/canvas-assets/{id}",
+            get(get_canvas_asset).delete(delete_canvas_asset),
+        )
         .route("/api/packs", get(list_packs))
         .route(
             "/api/packs/{video_id}",
@@ -2254,6 +2324,352 @@ async fn save_calendar_day(
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Failed to save calendar entry: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn is_valid_canvas_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn is_valid_canvas_viewport(v: &serde_json::Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    ["x", "y", "zoom"].iter().all(|k| {
+        obj.get(*k)
+            .and_then(|n| n.as_f64())
+            .map(f64::is_finite)
+            .unwrap_or(false)
+    })
+}
+
+async fn get_canvases(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Canvas sync requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    match db.list_canvas_boards_for_owner(user.id).await {
+        Ok(boards) => (StatusCode::OK, Json(CanvasBoardsResponse { boards })).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to load canvas boards: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_canvas_board(
+    user: AuthUser,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut board): Json<CanvasBoardRecord>,
+) -> impl IntoResponse {
+    if !is_valid_canvas_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid canvas board id." })),
+        )
+            .into_response();
+    }
+    board.id = id;
+    board.name = board.name.trim().to_string();
+    if board.name.is_empty() {
+        board.name = "Untitled Board".to_string();
+    }
+    if board.name.chars().count() > 160 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Canvas board name is too long (max 160 chars)." })),
+        )
+            .into_response();
+    }
+    if !matches!(board.grid_mode.as_str(), "dots" | "grid" | "none") {
+        board.grid_mode = "dots".to_string();
+    }
+    let Some(elements) = board.elements.as_array() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Canvas elements must be an array." })),
+        )
+            .into_response();
+    };
+    if elements.len() > 5_000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Canvas board has too many elements (max 5000)." })),
+        )
+            .into_response();
+    }
+    if !is_valid_canvas_viewport(&board.viewport) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Canvas viewport must contain finite x, y, and zoom values." })),
+        )
+            .into_response();
+    }
+    let approx_bytes = serde_json::to_vec(&board.elements)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if approx_bytes > 5 * 1024 * 1024 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Canvas board exceeds maximum allowed size (5 MB)." })),
+        )
+            .into_response();
+    }
+
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Canvas sync requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    match db.save_canvas_board(user.id, &board).await {
+        Ok(updated_at) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "saved",
+                "updatedAt": updated_at.to_rfc3339(),
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to save canvas board: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_canvas_board(
+    user: AuthUser,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if !is_valid_canvas_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid canvas board id." })),
+        )
+            .into_response();
+    }
+
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Canvas sync requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    match db.delete_canvas_board(user.id, &id).await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "deleted" })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to delete canvas board: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+const MAX_CANVAS_ASSET_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_allowed_asset_type(ct: &str) -> bool {
+    matches!(
+        ct,
+        "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml" | "image/gif"
+    )
+}
+
+async fn list_canvas_assets(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Asset storage requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    match db.list_canvas_assets_for_owner(user.id).await {
+        Ok(assets) => (StatusCode::OK, Json(CanvasAssetsResponse { assets })).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to list canvas assets: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn upload_canvas_asset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<UploadCanvasAssetRequest>,
+) -> impl IntoResponse {
+    let content_type = req.content_type.trim().to_ascii_lowercase();
+    if !is_allowed_asset_type(&content_type) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Unsupported image type. Use PNG, SVG, WebP, JPEG, or GIF." })),
+        )
+            .into_response();
+    }
+    let clean_name = req.name.trim();
+    let name: String = if clean_name.is_empty() {
+        "sprite".to_string()
+    } else {
+        clean_name.chars().take(80).collect()
+    };
+    let b64 = req
+        .data_base64
+        .split_once(",")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&req.data_base64)
+        .trim();
+    let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid base64 image data." })),
+        )
+            .into_response();
+    };
+    if bytes.is_empty() || bytes.len() > MAX_CANVAS_ASSET_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Sprite image must be between 1 byte and 2 MB." })),
+        )
+            .into_response();
+    }
+
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Asset storage requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    let id = format!("ast_{}", Uuid::new_v4().simple());
+    match db
+        .save_canvas_asset(user.id, &id, &name, &content_type, &bytes)
+        .await
+    {
+        Ok(asset) => (StatusCode::CREATED, Json(asset)).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to save canvas asset: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_canvas_asset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if !is_valid_canvas_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid asset id." })),
+        )
+            .into_response();
+    }
+
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Asset storage requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    match db.get_canvas_asset_for_owner(user.id, &id).await {
+        Ok(Some((content_type, data))) => {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Ok(val) = axum::http::HeaderValue::from_str(&content_type) {
+                headers.insert(axum::http::header::CONTENT_TYPE, val);
+            }
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, max-age=3600"),
+            );
+            headers.insert(
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            if content_type == "image/svg+xml" {
+                headers.insert(
+                    axum::http::header::CONTENT_SECURITY_POLICY,
+                    axum::http::HeaderValue::from_static("sandbox"),
+                );
+            }
+            (StatusCode::OK, headers, data).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Asset not found." })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to load canvas asset: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_canvas_asset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if !is_valid_canvas_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid asset id." })),
+        )
+            .into_response();
+    }
+
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Asset storage requires a configured database." })),
+        )
+            .into_response();
+    };
+
+    match db.delete_canvas_asset(user.id, &id).await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "deleted" })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to delete canvas asset: {error}") })),
         )
             .into_response(),
     }

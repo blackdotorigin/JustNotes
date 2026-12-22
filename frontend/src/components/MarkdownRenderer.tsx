@@ -10,6 +10,9 @@ import {
   resolvePackAssetUrl
 } from "../api";
 import { bindSessionMedia, getCachedLocalMedia, loadLocalMedia } from "../lib/localMediaStore";
+import { ACCEPT_VIDEO } from "../lib/noteAttachments";
+import { tokenizeCode } from "../lib/syntaxHighlight";
+import { MermaidDiagram } from "./MermaidDiagram";
 import type { PackSummary } from "../types";
 import { AudioPlayerCard } from "./AudioPlayerCard";
 import { NoteWidget } from "./NoteWidgets";
@@ -538,7 +541,7 @@ const LocalVideoPlayer: React.FC<{ path: string; name: string }> = ({ path, name
           <input
             ref={repickRef}
             type="file"
-            accept=".mp4,.webm,.mov,.m4v,.ogv,.mkv,video/*"
+            accept={ACCEPT_VIDEO}
             hidden
             onChange={handleRepick}
           />
@@ -653,8 +656,33 @@ function extractText(node: React.ReactNode): string {
   return "";
 }
 
+export const HighlightedCode: React.FC<{ language: string; code: string }> = ({
+  language,
+  code
+}) => {
+  const tokens = useMemo(() => tokenizeCode(code, language), [code, language]);
+
+  return (
+    <code className={language ? `language-${language}` : undefined}>
+      {tokens.map((tok, idx) =>
+        tok.type === "plain" ? (
+          <React.Fragment key={idx}>{tok.text}</React.Fragment>
+        ) : (
+          <span key={idx} className={`tok tok-${tok.type}`}>
+            {tok.text}
+          </span>
+        )
+      )}
+    </code>
+  );
+};
+
 const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language, code }) => {
   const [copied, setCopied] = useState(false);
+
+  if (language.trim().toLowerCase() === "mermaid") {
+    return <MermaidDiagram code={code} />;
+  }
 
   const handleCopy = async () => {
     try {
@@ -675,8 +703,8 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      <pre>
-        <code>{code}</code>
+      <pre className="code-card-pre">
+        <HighlightedCode language={language} code={code} />
       </pre>
     </div>
   );

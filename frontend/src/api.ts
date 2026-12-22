@@ -21,6 +21,7 @@ import type {
   UploadStatusResponse,
   UserRole
 } from "./types";
+import type { CanvasBoard } from "./lib/canvasTypes";
 
 const TOKEN_STORAGE_KEY = "justnotes-auth-token";
 const API_BASE_STORAGE_KEY = "justnotes-api-base";
@@ -441,6 +442,71 @@ export function saveCalendarDay(date: string, day: CalendarDay): Promise<{ statu
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(day)
+  });
+}
+
+export function fetchCanvasBoards(): Promise<{ boards: CanvasBoard[] }> {
+  return jsonFetch("/api/canvases");
+}
+
+export function saveCanvasBoard(board: CanvasBoard): Promise<{ status: string; updatedAt: string }> {
+  return jsonFetch(`/api/canvases/${encodeURIComponent(board.id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(board)
+  });
+}
+
+export function deleteCanvasBoard(boardId: string): Promise<{ status: string }> {
+  return jsonFetch(`/api/canvases/${encodeURIComponent(boardId)}`, {
+    method: "DELETE"
+  });
+}
+
+export interface CanvasAssetMeta {
+  id: string;
+  name: string;
+  contentType: string;
+  byteSize: number;
+  createdAt: string;
+}
+
+export function fetchCanvasAssets(): Promise<{ assets: CanvasAssetMeta[] }> {
+  return jsonFetch("/api/canvas-assets");
+}
+
+export function uploadCanvasAsset(payload: {
+  name: string;
+  contentType: string;
+  dataBase64: string;
+}): Promise<CanvasAssetMeta> {
+  return jsonFetch("/api/canvas-assets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+}
+
+export function deleteCanvasAsset(assetId: string): Promise<{ status: string }> {
+  return jsonFetch(`/api/canvas-assets/${encodeURIComponent(assetId)}`, {
+    method: "DELETE"
+  });
+}
+
+export async function fetchCanvasAssetDataUrl(assetId: string): Promise<string> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(apiUrl(`/api/canvas-assets/${encodeURIComponent(assetId)}`), {
+    headers
+  });
+  if (!res.ok) throw new Error(`Asset fetch failed (${res.status})`);
+  const blob = await res.blob();
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Failed to read sprite asset"));
+    reader.readAsDataURL(blob);
   });
 }
 

@@ -1,5 +1,7 @@
 import React, { useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
+import { HighlightedCode } from "./MarkdownRenderer";
+import { MermaidDiagram } from "./MermaidDiagram";
 
 interface TableModalProps {
   onInsert: (markdown: string) => void;
@@ -198,7 +200,7 @@ export const CodeBlockModal: React.FC<CodeModalProps> = ({ onInsert, onClose }) 
             <label htmlFor="code-body-input">Code</label>
             <textarea
               id="code-body-input"
-              rows={10}
+              rows={8}
               value={code}
               onChange={(e) => setCode(e.target.value)}
               placeholder="Paste or type your code here..."
@@ -206,6 +208,23 @@ export const CodeBlockModal: React.FC<CodeModalProps> = ({ onInsert, onClose }) 
               autoFocus
             />
           </div>
+          {code.trim().length > 0 && (
+            <div className="field">
+              <label>Preview</label>
+              {lang === "mermaid" ? (
+                <MermaidDiagram code={code.replace(/\n$/, "")} compact />
+              ) : (
+                <div className="code-card code-modal-preview">
+                  <div className="code-card-head">
+                    <span className="code-lang">{lang}</span>
+                  </div>
+                  <pre className="code-card-pre">
+                    <HighlightedCode language={lang} code={code.replace(/\n$/, "")} />
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
         </div>
         <div className="modal-foot">
           <button type="button" className="subtle-btn" onClick={onClose}>

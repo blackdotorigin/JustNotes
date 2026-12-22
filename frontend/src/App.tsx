@@ -17,7 +17,8 @@ import {
   Square,
   Trash2,
   Upload,
-  UploadCloud,
+  Video,
+  Workflow,
   X,
   Youtube
 } from "lucide-react";
@@ -35,6 +36,7 @@ import {
   logoutAccount,
   setUnauthorizedHandler
 } from "./api";
+import { ACCEPT_MARKDOWN, isFileDragEvent, isMarkdownFile } from "./lib/noteAttachments";
 import {
   clearLocalStore,
   deletePackLocal,
@@ -50,6 +52,7 @@ import { CalendarView } from "./components/CalendarView";
 import { ChatWithAiModal } from "./components/ChatWithAiModal";
 import { DocumentView } from "./components/DocumentView";
 import { ImportModal } from "./components/ImportModal";
+import { InfiniteCanvasView } from "./components/InfiniteCanvasView";
 import { getModelTierById, readSavedModelTier, type ModelTierId } from "./lib/modelTiers";
 import type {
   AiSettings,
@@ -130,7 +133,7 @@ export const App: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     window.matchMedia("(min-width: 701px)").matches
   );
-  const [activeView, setActiveView] = useState<"workspace" | "calendar">("workspace");
+  const [activeView, setActiveView] = useState<"workspace" | "calendar" | "canvas">("workspace");
   const [homeFilter, setHomeFilter] = useState<"all" | "notes" | "study">("all");
   const [search, setSearch] = useState("");
   const [jobs, setJobs] = useState<JobRecord[]>([]);
@@ -290,11 +293,9 @@ export const App: React.FC = () => {
   };
 
   const importMarkdownFiles = async (files: FileList | File[]) => {
-    const list = Array.from(files).filter((f) =>
-      /\.(md|markdown|txt)$/i.test(f.name) || f.type.includes("markdown") || f.type === "text/plain"
-    );
+    const list = Array.from(files).filter(isMarkdownFile);
     if (list.length === 0) {
-      setError("Please drop a .md or .markdown file.");
+      setError("Please select or drop a .md or .markdown file.");
       return;
     }
 
@@ -316,21 +317,34 @@ export const App: React.FC = () => {
     }
   };
 
+  const isInsideNoteEditor = (target: EventTarget | null): boolean =>
+    target instanceof Element && Boolean(target.closest(".block-canvas, .editor-shell"));
+
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!isFileDragEvent(e.dataTransfer)) return;
+    if (isInsideNoteEditor(e.target)) {
+      dragDepth.current = 0;
+      setIsDragging(false);
+      return;
+    }
     e.preventDefault();
     dragDepth.current += 1;
     setIsDragging(true);
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!isFileDragEvent(e.dataTransfer)) return;
+    if (isInsideNoteEditor(e.target)) {
+      setIsDragging(false);
+      return;
+    }
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!isFileDragEvent(e.dataTransfer)) return;
+    if (isInsideNoteEditor(e.target)) return;
     e.preventDefault();
     dragDepth.current = Math.max(0, dragDepth.current - 1);
     if (dragDepth.current === 0) {
@@ -339,6 +353,11 @@ export const App: React.FC = () => {
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (isInsideNoteEditor(e.target)) {
+      dragDepth.current = 0;
+      setIsDragging(false);
+      return;
+    }
     e.preventDefault();
     dragDepth.current = 0;
     setIsDragging(false);
@@ -464,6 +483,12 @@ export const App: React.FC = () => {
   return (
     <div
       className="notion-shell"
+      onDragEnterCapture={(e) => {
+        if (isFileDragEvent(e.dataTransfer) && isInsideNoteEditor(e.target)) {
+          dragDepth.current = 0;
+          setIsDragging(false);
+        }
+      }}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -473,7 +498,7 @@ export const App: React.FC = () => {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".md,.markdown,text/markdown,text/plain"
+        accept={ACCEPT_MARKDOWN}
         multiple
         hidden
         onChange={(e) => {
@@ -593,23 +618,25 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-action-btn"
             onClick={() => {
-              setImportTab("youtube");
+              setImportTab("upload");
               setImportOpen(true);
+              closeMobileSidebar();
             }}
           >
-            <Youtube size={15} />
-            Import YouTube
+            <Video size={15} />
+            Add video
           </button>
           <button
             type="button"
-            className="sidebar-action-btn"
+            className={`sidebar-action-btn ${activeView === "canvas" ? "active" : ""}`}
             onClick={() => {
-              setImportTab("upload");
-              setImportOpen(true);
+              setActiveView("canvas");
+              closeMobileSidebar();
             }}
+            title="Infinite Canvas — Feature Builder"
           >
-            <UploadCloud size={15} />
-            Upload video
+            <Workflow size={15} />
+            Infinite Canvas
           </button>
           <button
             type="button"
@@ -833,7 +860,15 @@ export const App: React.FC = () => {
         />
       )}
 
-      {activeView === "calendar" ? (
+      {activeView === "canvas" ? (
+        <InfiniteCanvasView
+          key={user.id}
+          userId={user.id}
+          theme={theme}
+          sidebarOpen={sidebarOpen}
+          onOpenSidebar={() => setSidebarOpen(true)}
+        />
+      ) : activeView === "calendar" ? (
         <CalendarView
           key={user.id}
           userId={user.id}

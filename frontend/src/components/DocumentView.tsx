@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FileCode2,
   FileText,
+  Highlighter,
   Image as ImageIcon,
   Link2,
   Loader2,
@@ -43,6 +44,7 @@ import { BlockCanvasEditor } from "./BlockCanvasEditor";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { NotionEditor } from "./NotionEditor";
 import { OcrCompareView } from "./OcrCompareView";
+import { ProjectorOverlay } from "./ProjectorOverlay";
 
 type ActiveTab = DocSection | "compare";
 
@@ -120,6 +122,7 @@ export const DocumentView: React.FC<Props> = ({
   const [saveState, setSaveState] = useState<"idle" | "dirty" | "saving" | "saved">("idle");
   const [copiedMd, setCopiedMd] = useState(false);
   const [sourceMode, setSourceMode] = useState(false);
+  const [projectorMode, setProjectorMode] = useState(false);
   const [localAiReady, setLocalAiReady] = useState(false);
   const [localGenProgress, setLocalGenProgress] = useState<LocalGenerationState | null>(null);
   const saveTimer = useRef<number | null>(null);
@@ -305,6 +308,7 @@ export const DocumentView: React.FC<Props> = ({
 
   useEffect(() => {
     setCleanNotice(null);
+    setProjectorMode(false);
   }, [pack.metadata.video_id]);
 
   useEffect(() => {
@@ -550,6 +554,17 @@ export const DocumentView: React.FC<Props> = ({
 
           <div className="doc-toolbar-group">
             <div className="doc-toolbar-actions" aria-label="Note actions">
+              <button
+                type="button"
+                className={`source-toggle-btn ${projectorMode ? "active" : ""}`}
+                onClick={() => setProjectorMode((prev) => !prev)}
+                title={projectorMode ? "Exit projector highlighter (Esc)" : "Projector — draw temporary fading highlights"}
+                aria-pressed={projectorMode}
+              >
+                <Highlighter size={14} />
+                <span>{projectorMode ? "Projecting" : "Projector"}</span>
+              </button>
+
               <button
                 type="button"
                 className={`source-toggle-btn ${sourceMode ? "active" : ""}`}
@@ -828,6 +843,10 @@ export const DocumentView: React.FC<Props> = ({
           )}
         </div>
       </div>
+
+      {projectorMode && (
+        <ProjectorOverlay onClose={() => setProjectorMode(false)} />
+      )}
     </main>
   );
 };

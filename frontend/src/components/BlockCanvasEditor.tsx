@@ -5,11 +5,13 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronUp,
+  ClipboardPaste,
   Clock,
   Code2,
   Copy,
   FileText,
   Film,
+  GitBranch,
   GripVertical,
   Heading1,
   Heading2,
@@ -37,6 +39,18 @@ import {
 import type { PackSummary } from "../types";
 import { extractLocalDocumentMarkdown } from "../lib/localFileExtract";
 import { saveLocalFile } from "../lib/localMediaStore";
+import {
+  ACCEPT_AUDIO,
+  ACCEPT_DOCUMENTS,
+  ACCEPT_IMAGES,
+  ACCEPT_VIDEO,
+  classifyNoteFile,
+  extractClipboardFiles,
+  getFileExtension,
+  isFileDragEvent,
+  isMarkdownFile,
+  readFromClipboardApi
+} from "../lib/noteAttachments";
 import {
   classifyBlock,
   createBlock,
@@ -86,11 +100,18 @@ const BLOCK_OPTIONS: BlockOption[] = [
   { id: "quote", label: "Quote", description: "Capture a quote", icon: <Quote size={15} />, insert: "> ", editAfter: true },
   { id: "table", label: "Table", description: "Visual table builder", icon: <Table2 size={15} />, modal: "table" },
   { id: "code", label: "Code block", description: "Syntax block with copy", icon: <Code2 size={15} />, modal: "code" },
+  {
+    id: "mermaid",
+    label: "Mermaid flowchart",
+    description: "Visual flowchart diagram rendered offline",
+    icon: <GitBranch size={15} />,
+    insert: "```mermaid\nflowchart TD\n  A[Start] -->|Next| B{Decision}\n  B -->|Yes| C[Done]\n  B -->|No| D[Retry]\n```"
+  },
   { id: "photo", label: "Photo", description: "Add image stored on this device", icon: <ImagePlus size={15} />, attachment: "photo" },
   { id: "video", label: "Video file", description: "Embed local video player (MP4, WebM, MOV)", icon: <Film size={15} />, attachment: "video" },
   { id: "audio", label: "Audio file", description: "Add audio stored on this device", icon: <Volume2 size={15} />, attachment: "audio" },
   { id: "voice", label: "Voice note", description: "Record audio on this device", icon: <Mic size={15} />, attachment: "voice" },
-  { id: "file", label: "PDF / CSV / Excel", description: "Add local document or table", icon: <Paperclip size={15} />, attachment: "file" },
+  { id: "file", label: "PDF / CSV / Excel", description: "Add local PDF, CSV, or Excel file", icon: <Paperclip size={15} />, attachment: "file" },
   { id: "clock1", label: "Clock 1 (OnePlus Stacked)", description: "Medium OnePlus-style stacked clock (HH / MM)", icon: <Clock size={15} />, insert: "{{widget:clock1}}" },
   { id: "clock2", label: "Clock 2 (OnePlus Wide)", description: "Medium OnePlus-style wide clock (HH:MM)", icon: <Clock size={15} />, insert: "{{widget:clock2}}" },
   { id: "battery", label: "EV Battery", description: "Medium EV-style battery pack gauge", icon: <BatteryCharging size={15} />, insert: "{{widget:battery}}" },
@@ -440,6 +461,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
   const [activeModal, setActiveModal] = useState<{ kind: "table" | "code"; afterIdx: number } | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; pos: "before" | "after" } | null>(null);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [statusError, setStatusError] = useState("");
@@ -449,6 +471,9 @@ export const BlockCanvasEditor: React.FC<Props> = ({
   blocksRef.current = blocks;
   const lastEmittedRef = useRef<string>(value);
   const pendingInsertIdxRef = useRef<number>(blocks.length - 1);
+  const fileDragDepthRef = useRef(0);
+  const editingIdRef = useRef<string | null>(editingId);
+  editingIdRef.current = editingId;
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
@@ -695,7 +720,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
 
   const handleLocalFiles = async (
     files: File[],
-    kind: "photo" | "file" | "audio" | "voice" | "video",
+    kind: "photo" | "file" | "audio" | "voice" | "video" | "auto",
     afterIdx: number
   ) => {
     if (files.length === 0) return;
@@ -707,11 +732,30 @@ export const BlockCanvasEditor: React.FC<Props> = ({
 
     try {
       for (const file of files) {
-        const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-        const isVideo =
-          ["mp4", "webm", "mov", "m4v", "ogv", "mkv"].includes(ext) ||
-          file.type.toLowerCase().startsWith("video/");
-        const treatAsVideo = kind === "video" || (kind === "file" && isVideo);
+        if (kind === "auto" && isMarkdownFile(file)) {
+          const text = await file.text();
+          const parsed = parseMarkdownBlocks(text);
+          if (parsed.length > 0) {
+            created.push(...parsed);
+          } else if (text.trim()) {
+            created.push(createBlock(text.trim(), "paragraph"));
+          }
+          continue;
+        }
+
+        const detected = classifyNoteFile(file);
+        const resolvedKind = kind === "auto" ? detected : kind;
+
+        if (!resolvedKind) {
+          throw new Error(
+            `${file.name} is not supported. Drop PNG, JPG, GIF, WebP, PDF, CSV, XLS, XLSX, audio, video, or .md files.`
+          );
+        }
+
+        const ext = getFileExtension(file);
+        const treatAsVideo = resolvedKind === "video";
+        const isLocalAudio = resolvedKind === "audio" || resolvedKind === "voice";
+
         if (file.size === 0 || (!treatAsVideo && file.size > MAX_LOCAL_FILE_BYTES)) {
           throw new Error(
             treatAsVideo
@@ -719,19 +763,12 @@ export const BlockCanvasEditor: React.FC<Props> = ({
               : `${file.name} must be a non-empty file under 50 MB.`
           );
         }
-        const isImage =
-          ["png", "jpg", "jpeg", "gif", "webp"].includes(ext) ||
-          file.type.toLowerCase().startsWith("image/");
-        const isDoc = ["pdf", "csv", "xls", "xlsx"].includes(ext);
-        const isAudio =
-          ["m4a", "mp4", "mp3", "wav", "ogg", "oga", "webm", "aac", "flac", "opus"].includes(ext) ||
-          file.type.toLowerCase().startsWith("audio/");
 
         if (
-          (kind === "photo" && !isImage) ||
-          (kind === "video" && !isVideo) ||
-          (kind === "file" && !isDoc && !isVideo) ||
-          ((kind === "audio" || kind === "voice") && !isAudio)
+          (kind === "photo" && detected !== "photo") ||
+          (kind === "video" && detected !== "video") ||
+          (kind === "file" && detected !== "file") ||
+          ((kind === "audio" || kind === "voice") && detected !== "audio")
         ) {
           throw new Error(
             kind === "photo"
@@ -739,8 +776,8 @@ export const BlockCanvasEditor: React.FC<Props> = ({
               : kind === "video"
                 ? "Choose an MP4, WebM, MOV, M4V, MKV, or OGV video."
                 : kind === "file"
-                  ? "Choose a PDF, CSV, XLS, XLSX, or video file."
-                  : "Choose a supported audio file."
+                  ? "Choose a PDF, CSV, XLS, or XLSX file."
+                  : "Choose a supported audio file (MP3, M4A, WAV, OGG, AAC, FLAC, Opus, WebM)."
           );
         }
 
@@ -758,7 +795,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
           continue;
         }
 
-        if (kind === "audio" || kind === "voice") {
+        if (isLocalAudio) {
           const saved = await saveLocalFile(noteId, file, "audio");
           const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
           const target = `justnotes-local-audio:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
@@ -766,7 +803,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
           continue;
         }
 
-        if (kind === "photo") {
+        if (resolvedKind === "photo") {
           const saved = await saveLocalFile(noteId, file, "image");
           const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
           const target = `justnotes-local-file:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
@@ -777,7 +814,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
         const saved = await saveLocalFile(noteId, file, "file");
         const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
         const target = `justnotes-local-file:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
-        if (ext === "pdf") {
+        if (ext === "pdf" || file.type.toLowerCase() === "application/pdf") {
           created.push(createBlock(`![PDF: ${label}](${target})`, "media"));
         } else {
           const extracted = await extractLocalDocumentMarkdown(file, ext);
@@ -804,6 +841,126 @@ export const BlockCanvasEditor: React.FC<Props> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleLocalFilesRef = useRef(handleLocalFiles);
+  handleLocalFilesRef.current = handleLocalFiles;
+
+  // Support Ctrl+V / Cmd+V pasting of screenshots and files even when focus is on the page body.
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented || activeModal !== null) return;
+      const target = e.target;
+      if (target instanceof Element) {
+        if (target.closest(".block-canvas")) return; // handled by canvas onPaste
+        if (
+          target.closest(
+            "input, textarea, select, [contenteditable='true'], .modal-backdrop, .sidebar"
+          )
+        ) {
+          return;
+        }
+      }
+      const files = extractClipboardFiles(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      const activeIdx = editingIdRef.current
+        ? blocksRef.current.findIndex((b) => b.id === editingIdRef.current)
+        : -1;
+      const insertAfter = activeIdx >= 0 ? activeIdx : blocksRef.current.length - 1;
+      void handleLocalFilesRef.current(files, "auto", insertAfter);
+    };
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, [activeModal]);
+
+  const handleCanvasPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const files = extractClipboardFiles(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const target = e.target;
+    let insertAfter = blocksRef.current.length - 1;
+    if (target instanceof Element) {
+      const blockEl = target.closest("[data-block-id]");
+      const blockId = blockEl?.getAttribute("data-block-id");
+      if (blockId) {
+        const idx = blocksRef.current.findIndex((b) => b.id === blockId);
+        if (idx >= 0) insertAfter = idx;
+      }
+    }
+    void handleLocalFiles(files, "auto", insertAfter);
+  };
+
+  const handlePasteFromButton = async () => {
+    if (busy) return;
+    setStatusError("");
+    setStatusMsg("Reading clipboard…");
+    try {
+      const result = await readFromClipboardApi();
+      if (result.unsupported) {
+        setStatusMsg("");
+        setStatusError("Clipboard button is unavailable here. Press Ctrl+V / Cmd+V to paste.");
+        return;
+      }
+      if (result.files.length > 0) {
+        await handleLocalFiles(result.files, "auto", blocksRef.current.length - 1);
+        return;
+      }
+      if (result.text.trim()) {
+        const newBlocks = parseMarkdownBlocks(result.text.replace(/\s+$/, ""));
+        insertBlocksAfter(
+          blocksRef.current.length - 1,
+          newBlocks.length ? newBlocks : [createBlock(result.text)],
+          false
+        );
+        setStatusMsg("Pasted text from clipboard.");
+        return;
+      }
+      setStatusMsg("Clipboard is empty. Copy a screenshot or text, then paste.");
+    } catch {
+      setStatusMsg("");
+      setStatusError("Clipboard access denied. Press Ctrl+V / Cmd+V (or long-press Paste) inside the note.");
+    }
+  };
+
+  const handleCanvasDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (dragId || !isFileDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    fileDragDepthRef.current += 1;
+    setIsFileDragOver(true);
+  };
+
+  const handleCanvasDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (dragId || !isFileDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    if (!isFileDragOver) setIsFileDragOver(true);
+  };
+
+  const handleCanvasDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (dragId || !isFileDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+    if (fileDragDepthRef.current === 0) {
+      setIsFileDragOver(false);
+      setDropTarget(null);
+    }
+  };
+
+  const handleCanvasDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (dragId || !isFileDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    fileDragDepthRef.current = 0;
+    setIsFileDragOver(false);
+    setDropTarget(null);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length === 0) return;
+    void handleLocalFiles(files, "auto", blocksRef.current.length - 1);
   };
 
   const toggleVoiceRecording = async (afterIdx: number) => {
@@ -943,7 +1100,20 @@ export const BlockCanvasEditor: React.FC<Props> = ({
   );
 
   return (
-    <div className="block-canvas">
+    <div
+      className={`block-canvas ${isFileDragOver ? "is-file-drag-over" : ""}`}
+      onPaste={handleCanvasPaste}
+      onDragEnter={handleCanvasDragEnter}
+      onDragOver={handleCanvasDragOver}
+      onDragLeave={handleCanvasDragLeave}
+      onDrop={handleCanvasDrop}
+    >
+      {isFileDragOver && (
+        <div className="editor-drop-banner" aria-hidden="true">
+          <strong>Drop files to insert into this note</strong>
+          <span>Images (PNG, JPG, GIF, WebP), PDF, CSV, Excel, audio, video, or .md</span>
+        </div>
+      )}
       {visibleBlocks.map(({ block, index }) => {
         const isEditing = editingId === block.id;
         const isRich = isStandaloneRichBlock(block.kind);
@@ -956,22 +1126,53 @@ export const BlockCanvasEditor: React.FC<Props> = ({
         return (
           <React.Fragment key={block.id}>
             <div
+              data-block-id={block.id}
               className={`block-item kind-${block.kind} ${isEditing ? "editing" : ""} ${openMenuBlockId === block.id ? "menu-open" : ""} ${isDragging ? "dragging" : ""} ${dropClass}`}
               onDragOver={(e) => {
-                if (!dragId || dragId === block.id) return;
-                e.preventDefault();
-                const rect = e.currentTarget.getBoundingClientRect();
-                const pos = e.clientY > rect.top + rect.height / 2 ? "after" : "before";
-                if (dropTarget?.id !== block.id || dropTarget?.pos !== pos) {
-                  setDropTarget({ id: block.id, pos });
+                if (dragId && dragId !== block.id) {
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pos = e.clientY > rect.top + rect.height / 2 ? "after" : "before";
+                  if (dropTarget?.id !== block.id || dropTarget?.pos !== pos) {
+                    setDropTarget({ id: block.id, pos });
+                  }
+                  return;
+                }
+                if (!dragId && isFileDragEvent(e.dataTransfer)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = "copy";
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pos = e.clientY > rect.top + rect.height / 2 ? "after" : "before";
+                  if (dropTarget?.id !== block.id || dropTarget?.pos !== pos) {
+                    setDropTarget({ id: block.id, pos });
+                  }
+                  if (!isFileDragOver) setIsFileDragOver(true);
                 }
               }}
               onDragLeave={() => {
                 if (dropTarget?.id === block.id) setDropTarget(null);
               }}
               onDrop={(e) => {
-                e.preventDefault();
-                handleDropOnBlock(block.id);
+                if (dragId) {
+                  e.preventDefault();
+                  handleDropOnBlock(block.id);
+                  return;
+                }
+                if (isFileDragEvent(e.dataTransfer)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pos = e.clientY > rect.top + rect.height / 2 ? "after" : "before";
+                  const insertAfter = pos === "after" ? index : index - 1;
+                  fileDragDepthRef.current = 0;
+                  setIsFileDragOver(false);
+                  setDropTarget(null);
+                  const files = Array.from(e.dataTransfer.files ?? []);
+                  if (files.length > 0) {
+                    void handleLocalFiles(files, "auto", insertAfter);
+                  }
+                }
               }}
             >
               <div className="block-rail" aria-label="Block controls">
@@ -1360,10 +1561,21 @@ export const BlockCanvasEditor: React.FC<Props> = ({
             pendingInsertIdxRef.current = blocks.length - 1;
             fileInputRef.current?.click();
           }}
-          title="Add local PDF, CSV, Excel, or video file"
+          title="Add local PDF, CSV, or Excel file"
         >
           <Paperclip size={14} />
           File
+        </button>
+
+        <button
+          type="button"
+          className="block-quick-btn"
+          disabled={busy}
+          onClick={() => void handlePasteFromButton()}
+          title="Paste screenshot, image, or text from clipboard (Ctrl+V)"
+        >
+          <ClipboardPaste size={14} />
+          Paste
         </button>
 
         <span
@@ -1379,7 +1591,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
       <input
         ref={photoInputRef}
         type="file"
-        accept=".png,.jpg,.jpeg,.gif,.webp,image/*"
+        accept={ACCEPT_IMAGES}
         multiple
         hidden
         onChange={(e) => {
@@ -1391,7 +1603,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
       <input
         ref={audioInputRef}
         type="file"
-        accept=".mp3,.m4a,.mp4,.wav,.ogg,.oga,.webm,.aac,.flac,.opus,audio/*"
+        accept={ACCEPT_AUDIO}
         multiple
         hidden
         onChange={(e) => {
@@ -1403,7 +1615,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
       <input
         ref={videoInputRef}
         type="file"
-        accept=".mp4,.webm,.mov,.m4v,.ogv,.mkv,video/*"
+        accept={ACCEPT_VIDEO}
         multiple
         hidden
         onChange={(e) => {
@@ -1415,7 +1627,7 @@ export const BlockCanvasEditor: React.FC<Props> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".pdf,.csv,.xls,.xlsx,.mp4,.webm,.mov,.m4v,.ogv,.mkv,application/pdf,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,video/*"
+        accept={ACCEPT_DOCUMENTS}
         multiple
         hidden
         onChange={(e) => {

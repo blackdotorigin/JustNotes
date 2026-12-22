@@ -3,9 +3,11 @@ import {
   Activity,
   BatteryCharging,
   CheckSquare,
+  ClipboardPaste,
   Clock,
   Code2,
   FileText,
+  GitBranch,
   Heading1,
   Heading2,
   Heading3,
@@ -26,6 +28,17 @@ import {
 import type { PackSummary } from "../types";
 import { extractLocalDocumentMarkdown } from "../lib/localFileExtract";
 import { saveLocalFile } from "../lib/localMediaStore";
+import {
+  ACCEPT_AUDIO,
+  ACCEPT_DOCUMENTS,
+  ACCEPT_IMAGES,
+  classifyNoteFile,
+  extractClipboardFiles,
+  getFileExtension,
+  isFileDragEvent,
+  isMarkdownFile,
+  readFromClipboardApi
+} from "../lib/noteAttachments";
 import { CodeBlockModal, TableBuilderModal } from "./BlockModals";
 
 interface Props {
@@ -110,6 +123,13 @@ const SLASH_COMMANDS: SlashCommand[] = [
     description: "Syntax block with copy button",
     icon: <Code2 size={15} />,
     modal: "code"
+  },
+  {
+    id: "mermaid",
+    label: "Mermaid flowchart",
+    description: "Visual flowchart diagram rendered offline",
+    icon: <GitBranch size={15} />,
+    insert: "```mermaid\nflowchart TD\n  A[Start] -->|Next| B{Decision}\n  B -->|Yes| C[Done]\n  B -->|No| D[Retry]\n```\n"
   },
   {
     id: "photo",
@@ -199,6 +219,7 @@ export const NotionEditor: React.FC<Props> = ({
   const voiceRecorderRef = useRef<MediaRecorder | null>(null);
   const recordingStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const fileDragDepthRef = useRef(0);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [slashStartIdx, setSlashStartIdx] = useState<number>(0);
   const [linkQuery, setLinkQuery] = useState<string | null>(null);
@@ -209,6 +230,7 @@ export const NotionEditor: React.FC<Props> = ({
   const [attachmentError, setAttachmentError] = useState("");
   const [attachmentNotice, setAttachmentNotice] = useState("");
   const [voiceRecording, setVoiceRecording] = useState(false);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -340,60 +362,90 @@ export const NotionEditor: React.FC<Props> = ({
 
   const handleAttachmentFiles = async (
     files: File[],
-    kind: "photo" | "file" | "voice" | "audio"
+    kind: "photo" | "file" | "voice" | "audio" | "video" | "auto"
   ) => {
     if (files.length === 0) return;
     setAttachmentBusy(true);
     setAttachmentError("");
     setAttachmentNotice("");
     const warnings: string[] = [];
+    const snippets: string[] = [];
 
     try {
       for (const file of files) {
-        const isLocalAudioKind = kind === "voice" || kind === "audio";
-        if (file.size === 0 || file.size > MAX_LOCAL_FILE_BYTES) {
-          throw new Error(`${file.name} must be a non-empty file under 50 MB.`);
+        if (kind === "auto" && isMarkdownFile(file)) {
+          const text = await file.text();
+          if (text.trim()) snippets.push(text.trim());
+          continue;
         }
-        const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
-        const isImage =
-          ["png", "jpg", "jpeg", "gif", "webp"].includes(extension) ||
-          file.type.toLowerCase().startsWith("image/");
-        const isDocument = ["pdf", "csv", "xls", "xlsx"].includes(extension);
-        const isAudio =
-          ["m4a", "mp4", "mp3", "wav", "ogg", "oga", "webm", "aac", "flac", "opus"].includes(extension) ||
-          file.type.toLowerCase().startsWith("audio/");
+
+        const detected = classifyNoteFile(file);
+        const resolvedKind = kind === "auto" ? detected : kind;
+        if (!resolvedKind) {
+          throw new Error(
+            `${file.name} is not supported. Use PNG, JPG, GIF, WebP, PDF, CSV, XLS, XLSX, audio, video, or .md files.`
+          );
+        }
+
+        const isLocalAudioKind = resolvedKind === "voice" || resolvedKind === "audio";
+        const isVideo = resolvedKind === "video";
+
+        if (file.size === 0 || (!isVideo && file.size > MAX_LOCAL_FILE_BYTES)) {
+          throw new Error(
+            isVideo
+              ? `${file.name} is empty.`
+              : `${file.name} must be a non-empty file under 50 MB.`
+          );
+        }
+        const extension = getFileExtension(file);
         if (
-          (kind === "photo" && !isImage) ||
-          (kind === "file" && !isDocument) ||
-          (isLocalAudioKind && !isAudio)
+          (kind === "photo" && detected !== "photo") ||
+          (kind === "file" && detected !== "file") ||
+          (kind === "video" && detected !== "video") ||
+          ((kind === "voice" || kind === "audio") && detected !== "audio")
         ) {
           throw new Error(
             kind === "photo"
               ? "Choose a PNG, JPG, GIF, or WebP image."
               : kind === "file"
                 ? "Choose a PDF, CSV, XLS, or XLSX file."
-                : "Choose a supported audio file (MP3, M4A, WAV, OGG, WebM, AAC, FLAC)."
+                : kind === "video"
+                  ? "Choose an MP4, WebM, MOV, M4V, MKV, or OGV video."
+                  : "Choose a supported audio file (MP3, M4A, WAV, OGG, WebM, AAC, FLAC, Opus)."
           );
         }
 
-        setAttachmentNotice(`Saving ${file.name} on this device...`);
+        setAttachmentNotice(
+          isVideo ? `Linking ${file.name}...` : `Saving ${file.name} on this device...`
+        );
         const label = file.name
           .replace(/[\r\n]/g, " ")
           .replace(/[\\[\]]/g, "\\$&");
+
+        if (isVideo) {
+          const saved = await saveLocalFile(noteId, file, "video");
+          const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
+          const target = `justnotes-local-file:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
+          snippets.push(`![Video: ${label}](${target})`);
+          if (!saved.persisted) {
+            warnings.push(`${file.name}: linked for this session (too large for browser storage).`);
+          }
+          continue;
+        }
 
         if (isLocalAudioKind) {
           const saved = await saveLocalFile(noteId, file, "audio");
           const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
           const target = `justnotes-local-audio:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
-          insertAttachment(`![Voice note: ${label}](${target})`);
+          snippets.push(`![Voice note: ${label}](${target})`);
           continue;
         }
 
-        if (kind === "photo") {
+        if (resolvedKind === "photo") {
           const saved = await saveLocalFile(noteId, file, "image");
           const encodedPath = saved.path.split("/").map(encodeURIComponent).join("/");
           const target = `justnotes-local-file:${encodedPath}?name=${encodeURIComponent(saved.name)}`;
-          insertAttachment(`![${label}](${target})`);
+          snippets.push(`![${label}](${target})`);
           continue;
         }
 
@@ -404,11 +456,14 @@ export const NotionEditor: React.FC<Props> = ({
         const extracted = await extractLocalDocumentMarkdown(file, extension);
         const body = extracted.markdown.trim();
         const block =
-          extension === "pdf"
+          extension === "pdf" || file.type.toLowerCase() === "application/pdf"
             ? `### ${label}\n\n![PDF: ${label}](${target})`
             : `### ${label}\n\n${body || "_No readable text was found in this file._"}`;
-        insertAttachment(block);
+        snippets.push(block);
         if (extracted.warning) warnings.push(`${file.name}: ${extracted.warning}`);
+      }
+      if (snippets.length > 0) {
+        insertAttachment(snippets.join("\n\n"));
       }
       setAttachmentNotice(
         warnings.length
@@ -421,6 +476,78 @@ export const NotionEditor: React.FC<Props> = ({
     } finally {
       setAttachmentBusy(false);
     }
+  };
+
+  const handleTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = extractClipboardFiles(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void handleAttachmentFiles(files, "auto");
+  };
+
+  const handlePasteFromButton = async () => {
+    if (attachmentBusy) return;
+    setAttachmentError("");
+    setAttachmentNotice("Reading clipboard...");
+    try {
+      const result = await readFromClipboardApi();
+      if (result.unsupported) {
+        setAttachmentNotice("");
+        setAttachmentError("Clipboard button is unavailable here. Press Ctrl+V / Cmd+V to paste.");
+        return;
+      }
+      if (result.files.length > 0) {
+        await handleAttachmentFiles(result.files, "auto");
+        return;
+      }
+      if (result.text) {
+        insertAtCursor(result.text);
+        setAttachmentNotice("Pasted text from clipboard.");
+        return;
+      }
+      setAttachmentNotice("Clipboard is empty. Copy a screenshot or text, then paste.");
+    } catch {
+      setAttachmentNotice("");
+      setAttachmentError("Clipboard access denied. Press Ctrl+V / Cmd+V inside the editor.");
+    }
+  };
+
+  const handleShellDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    fileDragDepthRef.current += 1;
+    setIsFileDragOver(true);
+  };
+
+  const handleShellDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    if (!isFileDragOver) setIsFileDragOver(true);
+  };
+
+  const handleShellDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+    if (fileDragDepthRef.current === 0) {
+      setIsFileDragOver(false);
+    }
+  };
+
+  const handleShellDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    fileDragDepthRef.current = 0;
+    setIsFileDragOver(false);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length === 0) return;
+    void handleAttachmentFiles(files, "auto");
   };
 
   const startVoiceRecording = async () => {
@@ -635,7 +762,19 @@ export const NotionEditor: React.FC<Props> = ({
   ];
 
   return (
-    <div className="editor-shell">
+    <div
+      className={`editor-shell ${isFileDragOver ? "is-file-drag-over" : ""}`}
+      onDragEnter={handleShellDragEnter}
+      onDragOver={handleShellDragOver}
+      onDragLeave={handleShellDragLeave}
+      onDrop={handleShellDrop}
+    >
+      {isFileDragOver && (
+        <div className="editor-drop-banner" aria-hidden="true">
+          <strong>Drop files to insert into this note</strong>
+          <span>Images (PNG, JPG, GIF, WebP), PDF, CSV, Excel, audio, video, or .md</span>
+        </div>
+      )}
       <div className="editor-toolbar">
         {toolbarButtons.map((b, i) => (
           <React.Fragment key={b.cmd.id}>
@@ -674,6 +813,16 @@ export const NotionEditor: React.FC<Props> = ({
             </button>
           </React.Fragment>
         ))}
+        <button
+          type="button"
+          className="tb-btn"
+          disabled={attachmentBusy}
+          onClick={() => void handlePasteFromButton()}
+          title="Paste screenshot, image, or text from clipboard (Ctrl+V)"
+        >
+          <ClipboardPaste size={14} />
+          <span>Paste</span>
+        </button>
         <button
           type="button"
           className={`tb-btn ${voiceRecording ? "recording" : ""}`}
@@ -752,20 +901,22 @@ export const NotionEditor: React.FC<Props> = ({
         value={value}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
-        placeholder="Type '/' for blocks or '[[' to link another note..."
+        onPaste={handleTextareaPaste}
+        placeholder="Type '/' for blocks, '[[' to link, paste a screenshot, or drop files..."
         spellCheck={false}
       />
       <input
         ref={photoInputRef}
         type="file"
-        accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp"
+        accept={ACCEPT_IMAGES}
+        multiple
         hidden
         onChange={(event) => handleFileInputChange(event, "photo")}
       />
       <input
         ref={fileInputRef}
         type="file"
-        accept=".pdf,.csv,.xls,.xlsx,application/pdf,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        accept={ACCEPT_DOCUMENTS}
         multiple
         hidden
         onChange={(event) => handleFileInputChange(event, "file")}
@@ -773,7 +924,7 @@ export const NotionEditor: React.FC<Props> = ({
       <input
         ref={audioInputRef}
         type="file"
-        accept=".mp3,.m4a,.mp4,.wav,.ogg,.oga,.webm,.aac,.flac,.opus,audio/*"
+        accept={ACCEPT_AUDIO}
         multiple
         hidden
         onChange={(event) => handleFileInputChange(event, "audio")}
@@ -781,7 +932,7 @@ export const NotionEditor: React.FC<Props> = ({
 
       <div className="editor-hint">
         <span>
-          <code>/</code> blocks · <code>[[</code> link note · <code>Tab</code> indent
+          <code>/</code> blocks · <code>[[</code> link note · <code>Ctrl+V</code> paste image · drop files
         </span>
         <span>
           <code>Ctrl+S</code> save

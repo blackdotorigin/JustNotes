@@ -55,10 +55,12 @@ for (const cppFile of ["CMakeLists.txt", "llama_jni.cpp"]) {
   console.log(`Copied cpp/${cppFile} ->`, dstCpp);
 }
 
-// 2. Register native plugins inside MainActivity.java (Capacitor 6)
+// 2. Register native plugins and enable display refresh-rate matching inside MainActivity.java (Capacitor 6)
 const mainActivityPath = path.join(appJavaDir, "MainActivity.java");
 if (fs.existsSync(mainActivityPath)) {
   let java = fs.readFileSync(mainActivityPath, "utf8");
+  let javaChanged = false;
+
   const missing = ["DeviceRamPlugin.class", "LocalAiPlugin.class"].filter(
     (cls) => !java.includes(cls)
   );
@@ -81,10 +83,97 @@ if (fs.existsSync(mainActivityPath)) {
         `public class MainActivity extends BridgeActivity {\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        ${registrations}\n        super.onCreate(savedInstanceState);\n    }\n}`
       );
     }
-    fs.writeFileSync(mainActivityPath, java, "utf8");
+    javaChanged = true;
     console.log("Patched MainActivity.java to register:", missing.join(", "));
   } else {
     console.log("MainActivity.java already registers all native plugins.");
+  }
+
+  // Match the device's highest supported display refresh rate (90Hz / 120Hz / 144Hz) at current resolution.
+  if (!java.includes("enableMaxDisplayRefreshRate")) {
+    const refreshImports = [
+      "import android.os.Build;",
+      "import android.view.Display;",
+      "import android.view.Window;",
+      "import android.view.WindowManager;"
+    ].filter((imp) => !java.includes(imp));
+
+    if (refreshImports.length > 0) {
+      java = java.replace(
+        "import com.getcapacitor.BridgeActivity;",
+        `${refreshImports.join("\n")}\nimport com.getcapacitor.BridgeActivity;`
+      );
+    }
+
+    if (java.includes("super.onCreate(savedInstanceState);")) {
+      java = java.replace(
+        "super.onCreate(savedInstanceState);",
+        "super.onCreate(savedInstanceState);\n        enableMaxDisplayRefreshRate();"
+      );
+    }
+
+    const refreshMethods = `
+    @Override
+    public void onResume() {
+        super.onResume();
+        enableMaxDisplayRefreshRate();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void enableMaxDisplayRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return;
+        }
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        Display display = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            ? getDisplay()
+            : getWindowManager().getDefaultDisplay();
+        if (display == null) {
+            display = getWindowManager().getDefaultDisplay();
+        }
+        if (display == null) {
+            return;
+        }
+        Display.Mode currentMode = display.getMode();
+        Display.Mode bestMode = currentMode;
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == currentMode.getPhysicalWidth()
+                && mode.getPhysicalHeight() == currentMode.getPhysicalHeight()
+                && mode.getRefreshRate() > bestMode.getRefreshRate()) {
+                bestMode = mode;
+            }
+        }
+        WindowManager.LayoutParams params = window.getAttributes();
+        boolean changed = false;
+        if (params.preferredDisplayModeId != bestMode.getModeId()) {
+            params.preferredDisplayModeId = bestMode.getModeId();
+            changed = true;
+        }
+        if (Math.abs(params.preferredRefreshRate - bestMode.getRefreshRate()) > 0.5f) {
+            params.preferredRefreshRate = bestMode.getRefreshRate();
+            changed = true;
+        }
+        if (changed) {
+            window.setAttributes(params);
+        }
+    }
+`;
+
+    const lastBrace = java.lastIndexOf("}");
+    if (lastBrace !== -1) {
+      java = `${java.slice(0, lastBrace)}${refreshMethods}}\n`;
+      javaChanged = true;
+      console.log("Patched MainActivity.java to match display refresh rate (up to 120Hz+).");
+    }
+  } else {
+    console.log("MainActivity.java already enables max display refresh rate.");
+  }
+
+  if (javaChanged) {
+    fs.writeFileSync(mainActivityPath, java, "utf8");
   }
 } else {
   console.warn("Warning: MainActivity.java not found at", mainActivityPath);
@@ -108,6 +197,14 @@ if (fs.existsSync(manifestPath)) {
     manifest = manifest.replace(
       "<application",
       '<application\n        android:largeHeap="true"'
+    );
+    changed = true;
+  }
+
+  if (!manifest.includes('android:hardwareAccelerated=')) {
+    manifest = manifest.replace(
+      "<application",
+      '<application\n        android:hardwareAccelerated="true"'
     );
     changed = true;
   }

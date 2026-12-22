@@ -10,6 +10,7 @@ import {
   UploadCloud
 } from "lucide-react";
 import { abortChunkUpload } from "../api";
+import { ACCEPT_UPLOAD_VIDEO } from "../lib/noteAttachments";
 import {
   BackendUploadEndpointMissingError,
   buildFileFingerprint,
@@ -59,7 +60,19 @@ export const VideoUploadPanel: React.FC<Props> = ({
 
   const selectFile = (candidate: File | null) => {
     if (!candidate) return;
-    if (!candidate.type.startsWith("video/") && !ACCEPTED_VIDEO_EXT.test(candidate.name)) {
+    const allowedMimes = new Set([
+      "video/mp4",
+      "video/webm",
+      "video/x-matroska",
+      "video/quicktime",
+      "video/x-m4v",
+      "video/x-msvideo"
+    ]);
+    const hasExtension = /\.[a-z0-9]{1,8}$/i.test(candidate.name);
+    const ok =
+      ACCEPTED_VIDEO_EXT.test(candidate.name) ||
+      (!hasExtension && allowedMimes.has(candidate.type.toLowerCase()));
+    if (!ok) {
       setErrorMsg("Please select a video file (.mp4, .webm, .mkv, .mov, .m4v, or .avi).");
       return;
     }
@@ -223,7 +236,7 @@ export const VideoUploadPanel: React.FC<Props> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept="video/*,.mp4,.webm,.mkv,.mov,.m4v,.avi"
+        accept={ACCEPT_UPLOAD_VIDEO}
         hidden
         onChange={(e) => {
           const picked = e.target.files?.[0] ?? null;

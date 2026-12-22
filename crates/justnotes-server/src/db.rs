@@ -1,5 +1,5 @@
 use crate::dao::{AiSettingsDao, SessionDao, UserDao};
-use crate::{BacklinkItem, CalendarDay, JobRecord, JobState, PackDetail, PackSummary};
+use crate::{BacklinkItem, CalendarDay, CanvasAssetMeta, CanvasBoardRecord, JobRecord, JobState, PackDetail, PackSummary};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use justnotes_core::{FrameInfo, PipelineConfig, PipelineProgress, TranscriptSource, VideoMetadata};
@@ -220,6 +220,34 @@ impl Database {
                 PRIMARY KEY (owner_id, entry_date)
             )
             "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS canvas_boards (
+                id           TEXT NOT NULL,
+                owner_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name         TEXT NOT NULL DEFAULT 'Feature Flow',
+                elements     JSONB NOT NULL DEFAULT '[]'::jsonb,
+                viewport     JSONB NOT NULL DEFAULT '{"x":0,"y":0,"zoom":1}'::jsonb,
+                grid_mode    TEXT NOT NULL DEFAULT 'dots',
+                sketch_mode  BOOLEAN NOT NULL DEFAULT true,
+                snap_to_grid BOOLEAN NOT NULL DEFAULT false,
+                updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (owner_id, id)
+            )
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_canvas_boards_owner ON canvas_boards (owner_id, updated_at DESC)",
+            r#"
+            CREATE TABLE IF NOT EXISTS canvas_assets (
+                id           TEXT NOT NULL,
+                owner_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name         TEXT NOT NULL DEFAULT 'asset',
+                content_type TEXT NOT NULL,
+                byte_size    INTEGER NOT NULL,
+                data         BYTEA NOT NULL,
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (owner_id, id)
+            )
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_canvas_assets_owner ON canvas_assets (owner_id, created_at DESC)",
             r#"
             CREATE TABLE IF NOT EXISTS frames (
                 id             TEXT NOT NULL,
@@ -743,6 +771,179 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn list_canvas_boards_for_owner(
+        &self,
+        owner_id: Uuid,
+    ) -> Result<Vec<CanvasBoardRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, elements, viewport, grid_mode, sketch_mode, snap_to_grid, updated_at
+            FROM canvas_boards
+            WHERE owner_id = $1
+            ORDER BY updated_at DESC
+            "#,
+        )
+        .bind(owner_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+                Ok(CanvasBoardRecord {
+                    id: row.try_get("id")?,
+                    name: row.try_get("name")?,
+                    elements: row.try_get("elements")?,
+                    viewport: row.try_get("viewport")?,
+                    grid_mode: row.try_get("grid_mode")?,
+                    sketch_mode: row.try_get("sketch_mode")?,
+                    snap_to_grid: row.try_get("snap_to_grid")?,
+                    updated_at: updated_at.to_rfc3339(),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn save_canvas_board(
+        &self,
+        owner_id: Uuid,
+        board: &CanvasBoardRecord,
+    ) -> Result<DateTime<Utc>> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO canvas_boards (owner_id, id, name, elements, viewport, grid_mode, sketch_mode, snap_to_grid, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+            ON CONFLICT (owner_id, id) DO UPDATE
+            SET name = EXCLUDED.name,
+                elements = EXCLUDED.elements,
+                viewport = EXCLUDED.viewport,
+                grid_mode = EXCLUDED.grid_mode,
+                sketch_mode = EXCLUDED.sketch_mode,
+                snap_to_grid = EXCLUDED.snap_to_grid,
+                updated_at = now()
+            RETURNING updated_at
+            "#,
+        )
+        .bind(owner_id)
+        .bind(&board.id)
+        .bind(&board.name)
+        .bind(&board.elements)
+        .bind(&board.viewport)
+        .bind(&board.grid_mode)
+        .bind(board.sketch_mode)
+        .bind(board.snap_to_grid)
+        .fetch_one(&self.pool)
+        .await?;
+        let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+        Ok(updated_at)
+    }
+
+    pub async fn delete_canvas_board(&self, owner_id: Uuid, board_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM canvas_boards WHERE owner_id = $1 AND id = $2")
+            .bind(owner_id)
+            .bind(board_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_canvas_assets_for_owner(
+        &self,
+        owner_id: Uuid,
+    ) -> Result<Vec<CanvasAssetMeta>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, content_type, byte_size, created_at
+            FROM canvas_assets
+            WHERE owner_id = $1
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(owner_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                let created_at: DateTime<Utc> = row.try_get("created_at")?;
+                Ok(CanvasAssetMeta {
+                    id: row.try_get("id")?,
+                    name: row.try_get("name")?,
+                    content_type: row.try_get("content_type")?,
+                    byte_size: row.try_get("byte_size")?,
+                    created_at: created_at.to_rfc3339(),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn get_canvas_asset_for_owner(
+        &self,
+        owner_id: Uuid,
+        asset_id: &str,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let row = sqlx::query(
+            "SELECT content_type, data FROM canvas_assets WHERE owner_id = $1 AND id = $2",
+        )
+        .bind(owner_id)
+        .bind(asset_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some((r.try_get("content_type")?, r.try_get("data")?))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn save_canvas_asset(
+        &self,
+        owner_id: Uuid,
+        id: &str,
+        name: &str,
+        content_type: &str,
+        data: &[u8],
+    ) -> Result<CanvasAssetMeta> {
+        let byte_size = data.len() as i32;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO canvas_assets (owner_id, id, name, content_type, byte_size, data, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, now())
+            ON CONFLICT (owner_id, id) DO UPDATE
+            SET name = EXCLUDED.name,
+                content_type = EXCLUDED.content_type,
+                byte_size = EXCLUDED.byte_size,
+                data = EXCLUDED.data
+            RETURNING created_at
+            "#,
+        )
+        .bind(owner_id)
+        .bind(id)
+        .bind(name)
+        .bind(content_type)
+        .bind(byte_size)
+        .bind(data)
+        .fetch_one(&self.pool)
+        .await?;
+        let created_at: DateTime<Utc> = row.try_get("created_at")?;
+        Ok(CanvasAssetMeta {
+            id: id.to_string(),
+            name: name.to_string(),
+            content_type: content_type.to_string(),
+            byte_size,
+            created_at: created_at.to_rfc3339(),
+        })
+    }
+
+    pub async fn delete_canvas_asset(&self, owner_id: Uuid, asset_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM canvas_assets WHERE owner_id = $1 AND id = $2")
+            .bind(owner_id)
+            .bind(asset_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn get_pack_for_owner(
